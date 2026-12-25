@@ -184,6 +184,7 @@ impl Port for SimPort {
         }
     }
 
+    #[inline]
     fn enter_critical(&self) {
         // `wrapping_add`, not `saturating_add`: this is the single
         // most-executed write in the port, and saturating cost four
@@ -200,6 +201,7 @@ impl Port for SimPort {
         self.nesting.set(self.nesting.get().wrapping_add(1));
     }
 
+    #[inline]
     fn exit_critical(&self) {
         // ONE compare, not three. `saturating_sub(1)` then `if nesting != 0`
         // cost a `cmp`, an `adc` to build the saturated value, and then a SECOND
@@ -240,6 +242,11 @@ impl Port for SimPort {
         // are measuring the simulator's software clock, not anything that ships.
         // So the host gets the faster shape and the target keeps its published
         // numbers.
+        //
+        // Re-tried on rv32 on 2026-12-25 with an early return and no shared
+        // store, now that the pair is always in line (`bench/rv32-ir`): sim_crit
+        // 62277 -> 58277, sim_nested 60277 -> 62277, sim_isr 67027 -> 69027. A
+        // wash; left alone.
         #[cfg(target_pointer_width = "64")]
         let nesting = {
             let n = self.nesting.get();
@@ -294,11 +301,13 @@ impl Port for SimPort {
         }
     }
 
+    #[inline]
     fn set_interrupt_mask_from_isr(&self) -> u32 {
         self.enter_critical();
         0
     }
 
+    #[inline]
     fn clear_interrupt_mask_from_isr(&self, _saved: u32) {
         self.exit_critical();
     }
