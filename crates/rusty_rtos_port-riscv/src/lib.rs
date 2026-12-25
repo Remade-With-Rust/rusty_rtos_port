@@ -738,9 +738,15 @@ impl Port for RiscvPort {
     /// line it is an `amoadd` per site; unpriced there.
     #[cfg_attr(not(feature = "small"), inline)]
     fn exit_critical(&self) {
-        let n = self.nesting.load(Ordering::Relaxed).saturating_sub(1);
-        self.nesting.store(n, Ordering::Relaxed);
-        if n == 0 {
+        // One compare of the count as loaded, not a saturating decrement and
+        // then a test of the result: two instructions fewer on both arms. A
+        // stray exit still leaves the count at zero, on the outermost arm, as
+        // the saturating form did.
+        let n = self.nesting.load(Ordering::Relaxed);
+        if n > 1 {
+            self.nesting.store(n.wrapping_sub(1), Ordering::Relaxed);
+        } else {
+            self.nesting.store(0, Ordering::Relaxed);
             self.exits.fetch_add(1, Ordering::Relaxed);
             // Only ever written by `enter_critical`, from `mask_interrupts`.
             restore_interrupts(self.was_enabled.load(Ordering::Relaxed));

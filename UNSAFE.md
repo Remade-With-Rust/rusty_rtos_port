@@ -50,7 +50,7 @@ that is genuinely different, because a RISC-V trap saves nothing.
 
 | item | what it does | why it is sound |
 |---|---|---|
-| `mask_interrupts` / `unmask_interrupts` / `restore_interrupts` (behind `enter_critical` / `exit_critical`) | `csrrci` / `csrsi` / `csrs` on `mstatus.MIE` | A CSR write defined by the ISA. Cannot fault. Not `nomem`: the write decides who may touch memory, so it is a compiler barrier (`firmware/riscv32-qemu-critical` fails without that). The nesting count is `saturating_sub` so a stray exit cannot wrap the depth and mask interrupts for ever. |
+| `mask_interrupts` / `unmask_interrupts` / `restore_interrupts` (behind `enter_critical` / `exit_critical`) | `csrrci` / `csrsi` / `csrs` on `mstatus.MIE` | A CSR write defined by the ISA. Cannot fault. Not `nomem`: the write decides who may touch memory, so it is a compiler barrier (`firmware/riscv32-qemu-critical` fails without that). The nesting count is decremented only above one, so a stray exit cannot wrap the depth and mask interrupts for ever. |
 | `idle_wait` | `wfi` | A hint instruction; cannot fault, touches no memory. |
 | `raise_switch` / `clear_switch_request` | `write_volatile` to `CLINT_MSIP` | A single fixed address, a module `const`, not reachable with a caller-supplied one. |
 | `mcycle` / `minstret` | `csrr` | Architecturally-defined counters. No memory, no fault. |
