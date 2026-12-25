@@ -563,17 +563,20 @@ impl RiscvPort {
 
     /// Ticks delivered so far.
     #[must_use]
+    #[inline]
     pub fn tick_count(&self) -> u64 {
         u64::from(self.ticks.load(Ordering::Relaxed))
     }
 
     /// Count one tick. A firmware calls this from its timer trap.
+    #[inline]
     pub fn note_tick(&self) {
         self.ticks.fetch_add(1, Ordering::Relaxed);
     }
 
     /// `portYIELD()` calls counted.
     #[must_use]
+    #[inline]
     pub fn yield_count(&self) -> u64 {
         u64::from(self.yields.load(Ordering::Relaxed))
     }
