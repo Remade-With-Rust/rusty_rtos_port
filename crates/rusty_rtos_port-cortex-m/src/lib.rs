@@ -175,11 +175,9 @@ mod pendsv {
             // The assembler does not see the target's FPU from module level.
             ".fpu fpv4-sp-d16
                  tst   lr, #0x10
-                 it    eq
-                 vstmdbeq r0!, {{s16-s31}}
+                 beq   5f
                  stmdb r0!, {{r4-r11}}
-                 it    eq
-                 addeq r0, r0, #1"
+             6:"
         };
     }
 
@@ -196,12 +194,35 @@ mod pendsv {
         () => {
             "    orr   lr, lr, #0x10
                  lsls  r1, r0, #31
-                 itt   ne
-                 subne r0, r0, #1
-                 bicne lr, lr, #0x10
+                 bne   7f
                  ldmia r0!, {{r4-r11}}
-                 it    ne
-                 vldmiane r0!, {{s16-s31}}"
+             8:"
+        };
+    }
+
+    /// The other halves of the two macros above, for a task with live FPU state:
+    /// after the handler's return, so that a task without any runs straight
+    /// through. As predicated instructions they cost every switch seven.
+    #[cfg(not(target_abi = "eabihf"))]
+    macro_rules! kairos_fpu_arms {
+        () => {
+            ""
+        };
+    }
+    #[cfg(target_abi = "eabihf")]
+    macro_rules! kairos_fpu_arms {
+        () => {
+            "5:
+                 vstmdb r0!, {{s16-s31}}
+                 stmdb r0!, {{r4-r11}}
+                 orr   r0, r0, #1
+                 b     6b
+             7:
+                 sub   r0, r0, #1
+                 bic   lr, lr, #0x10
+                 ldmia r0!, {{r4-r11}}
+                 vldmia r0!, {{s16-s31}}
+                 b     8b"
         };
     }
 
@@ -243,6 +264,7 @@ mod pendsv {
         "    isb",
         "3:",
         "    bx    lr",
+        kairos_fpu_arms!(),
         slot = sym CURRENT_SP_SLOT,
         scheduler = sym SCHEDULER,
     );
