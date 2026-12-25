@@ -418,7 +418,13 @@ impl Port for XtensaPort {
         // Only the OUTERMOST section's PS is kept: an inner `rsil` returns
         // a PS that is already masked, and restoring that on the way out
         // would leave interrupts off for good.
-        if self.nesting.fetch_add(1, Ordering::Relaxed) == 0 {
+        //
+        // A load and a store, not `fetch_add`: interrupts are masked, so nothing
+        // can come between them, and an atomic add on this ISA is an `s32c1i`
+        // loop.
+        let n = self.nesting.load(Ordering::Relaxed);
+        self.nesting.store(n.wrapping_add(1), Ordering::Relaxed);
+        if n == 0 {
             self.saved_ps.store(ps, Ordering::Relaxed);
         }
     }
@@ -429,7 +435,8 @@ impl Port for XtensaPort {
         let n = self.nesting.load(Ordering::Relaxed).saturating_sub(1);
         self.nesting.store(n, Ordering::Relaxed);
         if n == 0 {
-            self.exits.fetch_add(1, Ordering::Relaxed);
+            let exits = self.exits.load(Ordering::Relaxed);
+            self.exits.store(exits.wrapping_add(1), Ordering::Relaxed);
             restore_interrupts(self.saved_ps.load(Ordering::Relaxed));
         }
     }
