@@ -162,7 +162,7 @@ pub fn set_scheduler(f: Scheduler) {
 mod pendsv {
     use super::{CURRENT_SP_SLOT, SCHEDULER};
 
-    /// Push the outgoing task's registers below `r0`. Clobbers the flags.
+    /// Push the outgoing task's registers below `r0`. Clobbers only the flags.
     #[cfg(not(target_abi = "eabihf"))]
     macro_rules! kairos_save {
         () => {
@@ -234,7 +234,8 @@ mod pendsv {
         "PendSV:",
         // Nothing is running yet: the first task start pends a PendSV to get
         // itself onto the process stack, and there is no outgoing context.
-        "    ldr   r3, ={slot}",
+        // r3 = the slot's address, r1 = the scheduler's; one load for both.
+        "    ldrd  r1, r3, 9f",
         "    ldr   r2, [r3]",
         "    cbz   r2, 2f",
         "    mrs   r0, psp",
@@ -248,7 +249,6 @@ mod pendsv {
         // Ask the scheduler for the next task. It rewrites CURRENT_SP_SLOT.
         // With none installed the slot stands and the same task comes back.
         "    push  {{r3, lr}}",
-        "    ldr   r1, ={scheduler}",
         "    ldr   r1, [r1]",
         "    cbz   r1, 1f",
         "    blx   r1",
@@ -265,6 +265,8 @@ mod pendsv {
         "3:",
         "    bx    lr",
         kairos_fpu_arms!(),
+        ".p2align 2",
+        "9:  .word {scheduler}, {slot}",
         slot = sym CURRENT_SP_SLOT,
         scheduler = sym SCHEDULER,
     );

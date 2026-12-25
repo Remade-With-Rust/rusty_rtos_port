@@ -48,9 +48,9 @@ rusty_rtos_port-cortex-m = "0.2"
 | Cortex-M3 `PendSV` | instructions |
 |---|---:|
 | FreeRTOS `xPortPendSVHandler` | 19 |
-| Kairos `PendSV` | **22** |
+| Kairos `PendSV` | **21** |
 
-Both kernels reach the switch the same way, so the shapes match. The three extra
+Both kernels reach the switch the same way, so the shapes match. The two extra
 load the scheduler's address and check it: `set_scheduler` installs it at run
 time, where the C calls `vTaskSwitchContext` by name.
 

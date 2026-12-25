@@ -104,7 +104,7 @@ are in the trait's own docs for the same reason.
 | Cortex-M3, both arms the `PendSV` handler | instructions |
 |---|---:|
 | FreeRTOS `xPortPendSVHandler` | 19 |
-| Kairos `PendSV` | **22** |
+| Kairos `PendSV` | **21** |
 
 | RV32, preemptive switch | instructions | vs C |
 |---|---:|---:|
@@ -114,7 +114,7 @@ are in the trait's own docs for the same reason.
 Method: both arms counted in their own sections so the boundary is exact, not
 sampled. The Cortex-M row read 19 while the handler reached the scheduler through
 a 10-instruction Rust thunk in another section; the handler now loads and calls
-the scheduler itself, three more here and eight fewer a switch
+the scheduler itself, two more here and nine fewer a switch
 (`bench/m3-ir`, row `switch`). The RISC-V cooperative row reads 2.77× cheaper and should **not** be
 quoted as a win — see the kernel crate's README for why the ARM control is what
 makes it readable.
