@@ -189,6 +189,13 @@ fn cortex_m_switch_cell_passes() {
     require("mps2-an385-qemu-switch");
 }
 
+/// The same switch with an FPU, on a Cortex-M4F: `s0`-`s31` per task, and
+/// tasks whose exception frames differ in size.
+#[test]
+fn cortex_m_fpu_cell_passes() {
+    require("mps2-an386-qemu-fpu");
+}
+
 /// The SysTick-driven preemptive schedule.
 #[test]
 fn cortex_m_preempt_cell_passes() {

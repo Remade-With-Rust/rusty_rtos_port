@@ -100,6 +100,10 @@ const SHPR3: *mut u32 = 0xE000_ED20 as *mut u32;
 /// all, so the port keeps the slot and this is its address.
 ///
 /// `0` means "no task is running yet" and `PendSV` will not switch.
+///
+/// On a hard-float target bit 0 of the saved WORD (not of this address) marks a
+/// task switched out with live FPU state; the pointer is the word with that bit
+/// clear. A task built by [`init_stack`] has none.
 pub static CURRENT_SP_SLOT: AtomicUsize = AtomicUsize::new(0);
 
 /// What `PendSV` calls to choose the next task.
@@ -148,10 +152,72 @@ extern "C" fn kairos_pick_next() {
 // Callee-saved registers are the ones the exception frame does not carry:
 // the hardware stacks r0-r3, r12, lr, pc and xPSR on entry, so r4-r11 are
 // ours to save. A task's saved SP therefore points at its r4.
+//
+// # With an FPU
+//
+// On a hard-float target (`target_abi = "eabihf"`) two more things belong to
+// the task, and this is FreeRTOS's `ARM_CM4F` port's answer to both:
+//
+// * `s16`-`s31` are callee-saved and the hardware does not stack them. They are
+//   saved only when the task has used the FPU since it last left an exception,
+//   which is what bit 4 of `EXC_RETURN` CLEAR says. (The store also makes the
+//   core write out `s0`-`s15`, whose stacking it had deferred.)
+// * that same bit says how big a frame the exception return pops: 26 words, not
+//   8. So it is per task. FreeRTOS keeps the whole `EXC_RETURN` in a
+//   seventeenth word; here it is bit 0 of the saved SP, which a word-aligned
+//   pointer has to spare. That leaves `init_stack`'s sixteen words, and the
+//   safety contract that names them, the same on every target, and it keeps the
+//   security bits of an ARMv8-M `EXC_RETURN` whatever this exception came in
+//   with.
+//
+// Witnessed by `firmware/mps2-an386-qemu-fpu`, which hangs without it.
 #[cfg(target_arch = "arm")]
 #[expect(unsafe_code, reason = "the context switch itself: see UNSAFE.md")]
 mod pendsv {
     use super::CURRENT_SP_SLOT;
+
+    /// Push the outgoing task's registers below `r0`. Clobbers the flags.
+    #[cfg(not(target_abi = "eabihf"))]
+    macro_rules! kairos_save {
+        () => {
+            "    stmdb r0!, {{r4-r11}}"
+        };
+    }
+    #[cfg(target_abi = "eabihf")]
+    macro_rules! kairos_save {
+        () => {
+            // The assembler does not see the target's FPU from module level.
+            ".fpu fpv4-sp-d16
+                 tst   lr, #0x10
+                 it    eq
+                 vstmdbeq r0!, {{s16-s31}}
+                 stmdb r0!, {{r4-r11}}
+                 it    eq
+                 addeq r0, r0, #1"
+        };
+    }
+
+    /// Pop the incoming task's registers from `r0`. On an FPU it also takes the
+    /// frame size out of bit 0 of `r0` and puts it into `lr`. Clobbers `r1`.
+    #[cfg(not(target_abi = "eabihf"))]
+    macro_rules! kairos_restore {
+        () => {
+            "    ldmia r0!, {{r4-r11}}"
+        };
+    }
+    #[cfg(target_abi = "eabihf")]
+    macro_rules! kairos_restore {
+        () => {
+            "    orr   lr, lr, #0x10
+                 lsls  r1, r0, #31
+                 itt   ne
+                 subne r0, r0, #1
+                 bicne lr, lr, #0x10
+                 ldmia r0!, {{r4-r11}}
+                 it    ne
+                 vldmiane r0!, {{s16-s31}}"
+        };
+    }
 
     core::arch::global_asm!(
         ".section .text.PendSV",
@@ -169,7 +235,7 @@ mod pendsv {
         "    cbz   r0, 2f",
         // Save the outgoing task: r4-r11 below the hardware frame, then the
         // resulting SP into the slot r2 points at.
-        "    stmdb r0!, {{r4-r11}}",
+        kairos_save!(),
         "    str   r0, [r2]",
         "2:",
         // Ask the scheduler for the next task. It rewrites CURRENT_SP_SLOT.
@@ -181,7 +247,7 @@ mod pendsv {
         "    cbz   r2, 3f",
         "    ldr   r0, [r2]",
         "    cbz   r0, 3f",
-        "    ldmia r0!, {{r4-r11}}",
+        kairos_restore!(),
         "    msr   psp, r0",
         "    isb",
         "3:",

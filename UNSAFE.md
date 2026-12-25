@@ -30,7 +30,7 @@ This is the reason the crate exists and the reason it is allowed unsafe.
 | item | what it does | why it is sound |
 |---|---|---|
 | `init_stack` | Writes an initial exception frame | A documented `unsafe fn` (it was a safe `fn` through 0.2.1, which was unsound: safe code could hand it any address). The caller guarantees `top & !7` is one past at least 16 writable words used by nothing else. Every write is inside `aligned_top[-16 .. aligned_top]`, formed only by offsetting within that range, and the frame's layout is the architecture's: `xPSR, PC, LR, R12, R3, R2, R1, R0` high to low, then `R11..R4` below it. `fuzz/task_stacks` checks the window on every size and alignment. |
-| the `PendSV` symbol (`global_asm!` in `mod pendsv`) | Saves `r4-r11`, stores the SP, calls the scheduler, restores | `r4-r11` are exactly the registers the hardware does **not** stack on exception entry, so they are the ones that must be saved by hand. The handler refuses to touch anything when `CURRENT_SP_SLOT` or the slot it names is `0`, which is the "nothing is running yet" case. |
+| the `PendSV` symbol (`global_asm!` in `mod pendsv`) | Saves `r4-r11`, stores the SP, calls the scheduler, restores | `r4-r11` are exactly the registers the hardware does **not** stack on exception entry, so they are the ones that must be saved by hand. The handler refuses to touch anything when `CURRENT_SP_SLOT` or the slot it names is `0`, which is the "nothing is running yet" case. On a hard-float target it also saves `s16-s31` when `EXC_RETURN` bit 4 says the task has FPU state, and marks that in bit 0 of the saved SP so the incoming task's own frame size is restored. |
 | `kairos_pick_next` | `transmute` a `usize` to the scheduler fn pointer | The static only ever holds a value written by `set_scheduler`, whose parameter is that exact fn type; `0` is checked first as "none installed". |
 | `start_first_task` | Sets PSP, switches `CONTROL.SPSEL`, enters the task | Documented `unsafe fn`: the caller must have built the stack with `init_stack` and installed a scheduler. |
 
@@ -50,7 +50,7 @@ that is genuinely different, because a RISC-V trap saves nothing.
 
 | item | what it does | why it is sound |
 |---|---|---|
-| `mask_interrupts` / `unmask_interrupts` (behind `enter_critical` / `exit_critical`) | `csrrci` / `csrsi` on `mstatus.MIE` | A CSR write defined by the ISA. Cannot fault, touches no memory, and the nesting count is `saturating_sub` so a stray exit cannot wrap the depth and mask interrupts for ever. |
+| `mask_interrupts` / `unmask_interrupts` (behind `enter_critical` / `exit_critical`) | `csrrci` / `csrsi` on `mstatus.MIE` | A CSR write defined by the ISA. Cannot fault. Not `nomem`: the write decides who may touch memory, so it is a compiler barrier (`firmware/riscv32-qemu-critical` fails without that). The nesting count is `saturating_sub` so a stray exit cannot wrap the depth and mask interrupts for ever. |
 | `idle_wait` | `wfi` | A hint instruction; cannot fault, touches no memory. |
 | `raise_switch` / `clear_switch_request` | `write_volatile` to `CLINT_MSIP` | A single fixed address, a module `const`, not reachable with a caller-supplied one. |
 | `mcycle` / `minstret` | `csrr` | Architecturally-defined counters. No memory, no fault. |
