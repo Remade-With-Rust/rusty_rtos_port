@@ -19,6 +19,9 @@ rusty_rtos_core = { version = "0.2.8", default-features = false }
 [features]
 default = []
 alloc = ["rusty_rtos_core/alloc"]
+# The FLASH profile, as `rusty_rtos_port-riscv`'s feature of the same name:
+# keeps the critical-section pair out of line (one body, a `bl` per site).
+small = []
 
 [lints]
 workspace = true

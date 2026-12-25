@@ -553,6 +553,9 @@ impl Port for CortexMPort {
         }
     }
 
+    /// In line on the speed profile and out of line under `small`, as the
+    /// RISC-V port's pair is; its `enter_critical` prices both.
+    #[cfg_attr(not(feature = "small"), inline)]
     fn enter_critical(&self) {
         // Read PRIMASK BEFORE masking, and keep it only for the outermost
         // entry: that is the state `exit_critical` has to put back.
@@ -563,6 +566,8 @@ impl Port for CortexMPort {
         }
     }
 
+    /// See [`CortexMPort::enter_critical`] for when this is in line.
+    #[cfg_attr(not(feature = "small"), inline)]
     fn exit_critical(&self) {
         // Interrupts are already masked here, so the read-modify-write
         // needs no atomicity of its own; `Relaxed` is enough and the
@@ -593,12 +598,14 @@ impl Port for CortexMPort {
         }
     }
 
+    #[inline]
     fn set_interrupt_mask_from_isr(&self) -> u32 {
         let saved = primask();
         disable_interrupts();
         saved
     }
 
+    #[inline]
     fn clear_interrupt_mask_from_isr(&self, saved: u32) {
         if saved & 1 == 0 {
             enable_interrupts();
@@ -636,10 +643,12 @@ impl Port for CortexMPort {
         self.yields.fetch_add(1, Ordering::Relaxed);
     }
 
+    #[inline]
     fn enter_critical_from_isr(&self) -> u32 {
         self.set_interrupt_mask_from_isr()
     }
 
+    #[inline]
     fn exit_critical_from_isr(&self, mask: u32) {
         self.clear_interrupt_mask_from_isr(mask);
     }
