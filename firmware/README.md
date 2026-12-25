@@ -42,6 +42,7 @@ whole kill test.
 | `mps2-an505-qemu-mpu` | **an unprivileged task's four bad accesses, four refusals** (Cortex-M33, PMSAv8); two poisons FAIL |
 | `riscv32-qemu-switch` · `riscv32-qemu-preempt` | the same two on RV32; 201 switches, zero faults |
 | `riscv32-qemu-critical` | the masks mean what the kernel takes them to: a guarded read is bounded by its section, and a handler reads `in_isr` true |
+| `riscv32-qemu-radio-adapter` | the `esp-radio` adapter gives back all a deleted task owned, and its fresh frame suits the trap that enters it; no radio |
 | `xiao-s3-switch` | an Xtensa LX7 switch **on silicon**, 64 witness words a task |
 | `xiao-s3-radio` | the joint `esp-radio-rtos-driver` blocks on |
 | `xiao-s3-tickless` | **the Kernel on a tick on Xtensa**, and **400 alarm interrupts -> 0** on a real XIAO |

@@ -164,16 +164,45 @@ pub struct TaskSlot {
 /// context from whatever the scheduler chose.
 static mut SLOTS: [*mut TaskSlot; MAX_TASKS] = [core::ptr::null_mut(); MAX_TASKS];
 
-/// Record a slot against its kernel index.
+/// Record a slot against its kernel index, and answer the one it replaces.
+///
+/// A non-null answer is the slot of a task that deleted itself: it could not
+/// free the stack it stood on, and the kernel handing its index out again is
+/// what says it is gone. The caller owes it a [`release`].
 #[expect(unsafe_code, reason = "one write into the slot table")]
-fn register_slot(handle: TaskHandle, slot: *mut TaskSlot) {
+fn register_slot(handle: TaskHandle, slot: *mut TaskSlot) -> *mut TaskSlot {
     let index = handle.index() as usize;
-    // SAFETY: single core; every writer masks interrupts through
-    // `with_kernel`, and `index` is below `MAX_TASKS` because the kernel
-    // refuses to create more tasks than that.
+    // SAFETY: single core; every writer after start-up masks interrupts
+    // through `with_kernel`, and `index` is below `MAX_TASKS` because the
+    // kernel refuses to create more tasks than that.
     unsafe {
-        if let Some(cell) = (&raw mut SLOTS).cast::<*mut TaskSlot>().add(index).as_mut() {
-            *cell = slot;
+        match (&raw mut SLOTS).cast::<*mut TaskSlot>().add(index).as_mut() {
+            Some(cell) => core::mem::replace(cell, slot),
+            None => core::ptr::null_mut(),
+        }
+    }
+}
+
+/// Give back everything a deleted task owned: its semaphore, stack and slot.
+///
+/// Outside `with_kernel`, which deleting the semaphore takes for itself.
+///
+/// # Safety
+///
+/// `slot` came from `task_create`, its task is deleted and will never run
+/// again, and it is no longer in the slot table.
+#[expect(unsafe_code, reason = "freeing what the slot owns")]
+unsafe fn release(slot: *mut TaskSlot) {
+    // SAFETY: the contract: a leaked `Box` that nothing else reaches, and a
+    // stack that nothing stands on.
+    unsafe {
+        let owned = Box::from_raw(slot);
+        if let Some(semaphore) = owned.thread_semaphore {
+            Semaphore::delete(semaphore);
+        }
+        // `main` stands on the runtime's stack, which is not ours to free.
+        if !owned.stack.is_null() {
+            dealloc(owned.stack, owned.layout);
         }
     }
 }
@@ -209,7 +238,8 @@ pub fn register_main(handle: TaskHandle) {
         layout: Layout::new::<u8>(),
         thread_semaphore: None,
     }));
-    register_slot(handle, slot);
+    // Start-up: the index has had no task before this one.
+    let _ = register_slot(handle, slot);
 }
 
 /// Give a task the KERNEL created — `IDLE` or `Tmr Svc` — a stack and a body.
@@ -254,7 +284,8 @@ pub fn register_kernel_task(
         layout,
         thread_semaphore: None,
     }));
-    register_slot(handle, slot);
+    // Start-up, as `register_main`.
+    let _ = register_slot(handle, slot);
 }
 
 /// The handle for a task index, if this cell gave that index a context.
@@ -390,6 +421,7 @@ impl SchedulerImplementation for Scheduler {
             thread_semaphore: None,
         }));
 
+        let mut left_behind = core::ptr::null_mut();
         let made = with_kernel(&mut |k: &mut dyn KernelOps| {
             let handle = k.create_task(name, clamped)?;
             // SAFETY: `slot` was just leaked from a `Box` and nothing else
@@ -397,7 +429,7 @@ impl SchedulerImplementation for Scheduler {
             unsafe {
                 (*slot).handle = handle;
             }
-            register_slot(handle, slot);
+            left_behind = register_slot(handle, slot);
             Some(handle)
         });
         if made.is_none() {
@@ -407,6 +439,12 @@ impl SchedulerImplementation for Scheduler {
                 dealloc(stack, layout);
             }
             exhausted("a task (the kernel's task arena is full)");
+        }
+        if !left_behind.is_null() {
+            // SAFETY: this index was its task's, so that task is deleted; a
+            // task that has been deleted is never resumed, and this one is
+            // running. The table names the new slot.
+            unsafe { release(left_behind) };
         }
         NonNull::new(slot.cast::<()>()).unwrap_or(NonNull::dangling())
     }
@@ -425,25 +463,30 @@ impl SchedulerImplementation for Scheduler {
         let deleting_self = with_kernel(&mut |k: &mut dyn KernelOps| {
             let me = k.current();
             let _ = k.task_delete(Some(handle));
+            if me != handle {
+                // Under the same mask as the deletion: once it lifts, the
+                // index may belong to a new task.
+                let _ = register_slot(handle, core::ptr::null_mut());
+            }
             Some(me == handle)
-        })
-        .unwrap_or(false);
+        });
+        // The kernel could not be borrowed, so the task is alive and keeps
+        // what it owns.
+        let Some(deleting_self) = deleting_self else {
+            return;
+        };
 
         if deleting_self {
             // The kernel has taken this task off every list; the switch
             // below never returns, so the slot and its stack are left for
-            // the next `task_create` to reuse the index. Freeing the stack
-            // we are standing on is the one thing that must not happen here.
+            // the next `task_create` that gets the index, which releases
+            // them. Freeing the stack we are standing on is the one thing
+            // that must not happen here.
             host().yield_and_switch();
             return;
         }
-        register_slot(handle, core::ptr::null_mut());
-        // SAFETY: the task is deleted and not running, so its stack and slot
-        // are ours to release.
-        unsafe {
-            let owned = Box::from_raw(slot);
-            dealloc(owned.stack, owned.layout);
-        }
+        // SAFETY: the task is deleted and not running, and out of the table.
+        unsafe { release(slot) };
     }
 
     fn current_task_thread_semaphore(&self) -> SemaphorePtr {

@@ -155,6 +155,12 @@ fn riscv_switch_cell_passes() {
     require("riscv32-qemu-switch");
 }
 
+/// The radio adapter's task bookkeeping, which builds only for a chip.
+#[test]
+fn riscv_radio_adapter_cell_passes() {
+    require("riscv32-qemu-radio-adapter");
+}
+
 /// The preemptive switch, taken in the trap.
 #[test]
 fn riscv_preempt_cell_passes() {
