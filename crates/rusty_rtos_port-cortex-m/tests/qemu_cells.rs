@@ -105,6 +105,8 @@ fn cell(name: &str) -> (bool, String) {
         .args(["build", "--release"])
         .current_dir(&dir)
         .env_remove("CARGO_BUILD_TARGET")
+        // The ELF is looked for under the cell's own `target/`.
+        .env_remove("CARGO_TARGET_DIR")
         .env_remove("RUSTFLAGS")
         .env_remove("CARGO_ENCODED_RUSTFLAGS")
         .env_remove("CARGO_BUILD_RUSTFLAGS");

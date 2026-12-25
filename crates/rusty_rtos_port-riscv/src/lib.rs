@@ -558,27 +558,35 @@ impl RiscvPort {
 /// round trip cost an extraction: `csrrci` leaves the bit in position 3, so
 /// `old & 8 != 0` followed by `u32::from` compiled to `slli 0x1c` + `srli 0x1f`.
 /// Masking in place is one `andi 8`.
+///
+/// Neither this nor [`unmask_interrupts`] says `nomem`, and that is load
+/// bearing. The CSR write touches no memory, but it decides who else may, so
+/// the compiler must not carry an access across it. With `nomem` it did: a
+/// plain word read inside a section in a loop was read once, before the loop
+/// (`firmware/riscv32-qemu-critical`, witnessed on both pairs).
 #[cfg(target_arch = "riscv32")]
 #[inline(always)]
 fn mask_interrupts() -> u32 {
     let old: usize;
     // SAFETY: clears the global interrupt-enable bit and reports its old
-    // value in one instruction; touches no memory.
+    // value in one instruction; cannot fault at machine level.
     #[expect(unsafe_code, reason = "the critical section is an mstatus write")]
     unsafe {
-        core::arch::asm!("csrrci {0}, mstatus, 8", out(reg) old, options(nomem, nostack));
+        core::arch::asm!("csrrci {0}, mstatus, 8", out(reg) old, options(nostack));
     }
     (old & 8) as u32
 }
 
-/// Set `mstatus.MIE`.
+/// Set `mstatus.MIE`. A compiler barrier, as [`mask_interrupts`] is and for the
+/// same reason.
 #[cfg(target_arch = "riscv32")]
 #[inline(always)]
 fn unmask_interrupts() {
-    // SAFETY: sets the global interrupt-enable bit; touches no memory.
+    // SAFETY: sets the global interrupt-enable bit; cannot fault at machine
+    // level.
     #[expect(unsafe_code, reason = "the critical section is an mstatus write")]
     unsafe {
-        core::arch::asm!("csrsi mstatus, 8", options(nomem, nostack));
+        core::arch::asm!("csrsi mstatus, 8", options(nostack));
     }
 }
 
