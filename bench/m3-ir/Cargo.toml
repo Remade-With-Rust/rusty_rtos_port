@@ -1,0 +1,29 @@
+# Cortex-M instruction rows for the port: exact executed-instruction counts
+# under QEMU. Its own workspace, like every bench here. Run it with ./run.sh.
+[package]
+name = "m3-ir"
+version = "0.0.0"
+edition = "2021"
+publish = false
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+rusty_rtos_port-cortex-m = { path = "../../crates/rusty_rtos_port-cortex-m", default-features = false }
+rusty_rtos_core = { version = "0.2.8", default-features = false }
+cortex-m = "0.7"
+cortex-m-rt = "0.7"
+cortex-m-semihosting = "0.5"
+panic-halt = "1"
+
+# The profile of `bench/rv32-ir`: -O2, no LTO, a downstream crate's boundary.
+[profile.release]
+opt-level = 2
+lto = false
+codegen-units = 1
+panic = "abort"
+debug = "line-tables-only"
+
+[workspace]
+
+[patch.crates-io]
+rusty_rtos_core = { path = "../../../rusty_rtos_core/crates/rusty_rtos_core" }

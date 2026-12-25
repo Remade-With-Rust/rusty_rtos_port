@@ -1,0 +1,25 @@
+# STATIC Xtensa instruction counts for the port: no emulator here runs an LX7,
+# so a row is the number of instructions in one compiled function. Its own
+# workspace, like every bench here. Run it with ./run.sh.
+[package]
+name = "xtensa-static"
+version = "0.0.0"
+edition = "2021"
+publish = false
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+rusty_rtos_port-xtensa = { path = "../../crates/rusty_rtos_port-xtensa", default-features = false }
+rusty_rtos_core = { version = "0.2.8", default-features = false }
+
+# The profile of `bench/rv32-ir`.
+[profile.release]
+opt-level = 2
+lto = false
+codegen-units = 1
+panic = "abort"
+
+[workspace]
+
+[patch.crates-io]
+rusty_rtos_core = { path = "../../../rusty_rtos_core/crates/rusty_rtos_core" }
