@@ -314,8 +314,10 @@ pub unsafe fn init_stack(top: *mut usize, entry: extern "C" fn(usize) -> !, arg:
         let sp = (top as usize) & !0x7usize;
         let w = |sp: usize, i: usize, v: usize| {
             // one word below `sp`, counting up from 1
+            // Plain writes, as the C's: this is ordinary memory the caller can
+            // still reach, and they may be stored two at a time.
             let p = (sp as *mut usize).wrapping_sub(i);
-            core::ptr::write_volatile(p, v);
+            core::ptr::write(p, v);
         };
         w(sp, 1, 0x0100_0000); // xPSR: Thumb bit, nothing else
         let entry_addr = entry as extern "C" fn(usize) -> ! as usize;
