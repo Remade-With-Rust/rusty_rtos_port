@@ -541,7 +541,8 @@ impl Port for CortexMPort {
     const COMMITS_SWITCH: bool = true;
 
     fn yield_now(&self) {
-        self.yields.fetch_add(1, Ordering::Relaxed);
+        // No counter here: `Kernel::port_yield` calls `count_yield` just
+        // before this, and counting in both places doubles every yield.
         pend_switch();
     }
 

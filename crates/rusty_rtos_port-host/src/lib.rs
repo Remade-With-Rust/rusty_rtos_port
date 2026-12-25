@@ -1354,7 +1354,8 @@ impl Port for HostPort {
     const COMMITS_SWITCH: bool = true;
 
     fn yield_now(&self) {
-        self.yields.fetch_add(1, Ordering::Relaxed);
+        // No counter here: `Kernel::port_yield` calls `count_yield` just
+        // before this, and counting in both places doubles every yield.
         pend_switch();
     }
 
@@ -1452,6 +1453,20 @@ mod tests {
     #[test]
     fn the_thread_identity_is_never_the_free_marker() {
         assert_ne!(me(), 0, "zero means the lock is free");
+    }
+
+    /// `Kernel::port_yield` counts the yield and then asks for it, so counting
+    /// in `yield_now` as well would report two for one.
+    #[test]
+    fn a_kernel_yield_is_counted_once() {
+        let port = HostPort::new();
+        port.enter_critical();
+        port.count_yield();
+        port.yield_now();
+        // Drop the request rather than take it: no task is running here.
+        PENDING.store(false, Ordering::SeqCst);
+        port.exit_critical();
+        assert_eq!(port.yield_count(), 1, "one `portYIELD()`, one count");
     }
 
     /// A yield asked for from inside a critical section must be PENDED,
