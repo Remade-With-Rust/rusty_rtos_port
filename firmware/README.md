@@ -22,7 +22,7 @@ meant to be read together.
 | Cortex-M4F / M7 | same | `thumbv7em-none-eabihf` |
 | Cortex-M33 (QEMU `mps2-an505`) | same | `thumbv8m.main-none-eabi` / `thumbv8m.main-none-eabihf` |
 | RISC-V RV32 (QEMU `virt`) | `riscv-rt` + `rusty_rtos_port-riscv` | `riscv32imac-unknown-none-elf` |
-| ESP32-C6 / P4 | `esp-hal` + `rusty_rtos_port-riscv` | `riscv32imac-unknown-none-elf` / `riscv32imafc-unknown-none-elf` |
+| ESP32-C6 / P4 | `esp-hal` + `rusty_rtos_port-riscv` | `riscv32imac-unknown-none-elf` / `riscv32imafc-unknown-none-elf` (the port saves no float registers) |
 | ESP32 / ESP32-S3 | `esp-hal` (esp toolchain) + `rusty_rtos_port-xtensa` | `xtensa-esp32-none-elf` / `xtensa-esp32s3-none-elf` |
 
 ## The cells, and the one claim each makes
@@ -46,6 +46,9 @@ whole kill test.
 | `xiao-s3-switch` | an Xtensa LX7 switch **on silicon**, 64 witness words a task |
 | `xiao-s3-radio` | the joint `esp-radio-rtos-driver` blocks on |
 | `xiao-s3-tickless` | **the Kernel on a tick on Xtensa**, and **400 alarm interrupts -> 0** on a real XIAO |
+| `xiao-s3-nested` | interrupts nest over the kernel: 49,280 level-3 inside level-1, no value lost or out of order |
+| `xiao-s3-smp` | one kernel on both cores of an S3 |
+| `xiao-s3-wifi` · `xiao-s3-wifi-control` | the real Wi-Fi radio on the Kairos kernel, and the same scan on `esp-rtos` to compare |
 | `host-kernel` | the scheduling cell moved off the chip, on OS threads |
 
 The two tickless cells are worth reading together: they reach the same result

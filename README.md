@@ -23,8 +23,12 @@ stack initialisation and the context switch. This is where the family keeps the
   OS threads — each with a QEMU or on-part kill test, and each poison-proven:
   the test is re-run with the mechanism disabled and must FAIL.
 
-**Known gaps.** No SMP and no MPU. The Xtensa port is the newest and its
-context switch is proven from three frames deep rather than exhaustively.
+**Known gaps.** SMP and the MPU are proven in firmware cells
+(`firmware/xiao-s3-smp`, `firmware/mps2-an505-qemu-mpu`), not offered by these
+crates. The RISC-V port saves no floating-point registers, so on a core with an
+FPU (`riscv32imafc`) at most one task may use floats, and it must turn the FPU
+on itself. The Xtensa port is the newest and its context switch is proven from
+three frames deep rather than exhaustively.
 
 - This package's plan: [docs/plans/rusty_rtos_port.md](https://github.com/Remade-With-Rust/rusty_rtos_port/blob/main/docs/plans/rusty_rtos_port.md)
 - Every number: [docs/LEDGER.md](https://github.com/Remade-With-Rust/rusty_rtos_port/blob/main/docs/LEDGER.md)
@@ -179,7 +183,9 @@ cargo check -p rusty_rtos_port-core --no-default-features --features alloc \
 
 CI holds the core to `thumbv7em-none-eabihf`, `thumbv8m.main-none-eabihf`,
 `riscv32imac-unknown-none-elf` and `riscv32imafc-unknown-none-elf`, with and
-without `alloc`, plus `cargo deny check`. Firmware examples (Xtensa needs the
+without `alloc`, builds the Cortex-M and RISC-V ports and the radio adapter's
+RISC-V arm for them, and runs `cargo deny check`. It does not build the Xtensa
+port or run a QEMU cell. Firmware examples (Xtensa needs the
 esp toolchain; Cortex-M and RISC-V work on stable) are built from their own
 directories under `firmware/`.
 

@@ -37,7 +37,7 @@ trait from [`rusty_rtos_core`](https://crates.io/crates/rusty_rtos_core).
 
 ```toml
 [dependencies]
-rusty_rtos_port-xtensa = "0.2"
+rusty_rtos_port-xtensa = "0.3"
 ```
 
 ## Performance

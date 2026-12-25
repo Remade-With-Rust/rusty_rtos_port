@@ -6,9 +6,9 @@ Family plan: Kairos `docs/plans/rtos-mission.md` (umbrella repo) — its §2.1
 names what this package remakes, wraps and never touches; its §6 carries the
 phase this package's kill test belongs to. This file obeys that one.
 
-Written 2026-09-09. Status: **K1 — the sim port is complete and proven.**
-It carries the whole of sim contract v1 and no `unsafe` at all; the silicon
-ports, which do have `unsafe`, are K3's.
+Written 2026-09-09. Status: **the sim, Cortex-M, RISC-V, Xtensa and host ports
+are built, each with its kill tests.** The README's tables say what each has
+been proven on; the milestones below are kept as they were planned.
 
 ---
 
