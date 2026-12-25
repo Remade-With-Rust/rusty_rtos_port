@@ -391,6 +391,12 @@ mod asm {
         // a trap runs with interrupts masked for ever -- which is exactly
         // the defect `riscv32-qemu-preempt` witnessed.
         //
+        // Each CSR is swapped for the incoming value in one `csrrw`, where a
+        // read and then a write is two instructions. That puts the outgoing
+        // value in memory AFTER the incoming one is read, so a task switched to
+        // itself has to leave first: it would otherwise resume at whatever its
+        // `Context` held from last time. There is nothing to do for it anyway.
+        //
         // `t0` is scratch. It is caller-saved, so `riscv-rt`'s trap epilogue
         // reloads it from the INCOMING task's frame on the way out; clobbering
         // it after `sp` has moved is therefore safe.
@@ -399,6 +405,7 @@ mod asm {
         ".global kairos_riscv_switch_trap",
         ".type kairos_riscv_switch_trap, @function",
         "kairos_riscv_switch_trap:",
+        "  beq   a0, a1, 1f",
         "  sw    ra, 0(a0)",
         "  sw    sp, 4(a0)",
         "  sw    s0, 8(a0)",
@@ -413,10 +420,6 @@ mod asm {
         "  sw    s9, 44(a0)",
         "  sw    s10, 48(a0)",
         "  sw    s11, 52(a0)",
-        "  csrr  t0, mepc",
-        "  sw    t0, 56(a0)",
-        "  csrr  t0, mstatus",
-        "  sw    t0, 60(a0)",
         "  lw    ra, 0(a1)",
         "  lw    sp, 4(a1)",
         "  lw    s0, 8(a1)",
@@ -432,9 +435,12 @@ mod asm {
         "  lw    s10, 48(a1)",
         "  lw    s11, 52(a1)",
         "  lw    t0, 56(a1)",
-        "  csrw  mepc, t0",
+        "  csrrw t0, mepc, t0",
+        "  sw    t0, 56(a0)",
         "  lw    t0, 60(a1)",
-        "  csrw  mstatus, t0",
+        "  csrrw t0, mstatus, t0",
+        "  sw    t0, 60(a0)",
+        "1:",
         "  ret",
         ".size kairos_riscv_switch_trap, . - kairos_riscv_switch_trap",
         // A task that has never run cannot `ret` into `_start_trap_rust`:
