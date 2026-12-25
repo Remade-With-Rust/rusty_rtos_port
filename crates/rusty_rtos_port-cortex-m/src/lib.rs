@@ -561,7 +561,11 @@ impl Port for CortexMPort {
         // entry: that is the state `exit_critical` has to put back.
         let was = primask();
         disable_interrupts();
-        if self.nesting.fetch_add(1, Ordering::Relaxed) == 0 {
+        // A load and a store, not `fetch_add`: interrupts are masked, so nothing
+        // can come between them, and an atomic add on this ISA is a loop.
+        let n = self.nesting.load(Ordering::Relaxed);
+        self.nesting.store(n.wrapping_add(1), Ordering::Relaxed);
+        if n == 0 {
             self.saved_primask.store(was, Ordering::Relaxed);
         }
     }
