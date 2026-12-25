@@ -576,9 +576,13 @@ impl Port for CortexMPort {
         // Interrupts are already masked here, so the read-modify-write
         // needs no atomicity of its own; `Relaxed` is enough and the
         // ordering that matters is the `cpsie` below.
-        let n = self.nesting.load(Ordering::Relaxed).saturating_sub(1);
-        self.nesting.store(n, Ordering::Relaxed);
-        if n == 0 && self.saved_primask.load(Ordering::Relaxed) & 1 == 0 {
+        let n = self.nesting.load(Ordering::Relaxed);
+        if n > 1 {
+            self.nesting.store(n.wrapping_sub(1), Ordering::Relaxed);
+            return;
+        }
+        self.nesting.store(0, Ordering::Relaxed);
+        if self.saved_primask.load(Ordering::Relaxed) & 1 == 0 {
             // RESTORE, do not enable. An unconditional `cpsie i` here is a
             // defect, and a subtle one: a kernel call made from inside a
             // caller's own masked region ends that region early, silently,
