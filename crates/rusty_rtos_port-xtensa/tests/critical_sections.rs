@@ -163,3 +163,18 @@ fn a_fresh_context_starts_on_an_aligned_stack() {
     assert_eq!(context.A7, 7, "its parameter travels in A7");
     assert_ne!(context.PS & 0x0004_0000, 0, "PS.WOE must be set");
 }
+
+/// The from-ISR pair the KERNEL calls is `enter_critical_from_isr`, and its
+/// default in the trait masks nothing. Level-1 and level-2 handlers can be
+/// interrupted on this ISA, so the port has to answer with its real mask.
+///
+/// Off Xtensa both answers are 0, so nothing here can tell the real pair from
+/// the default by calling it. This reads the source instead; the instructions
+/// are witnessed by `bench/xtensa-static`, whose `isr_mask` row had no `rsil`.
+#[test]
+fn the_kernels_isr_pair_is_not_the_trait_default() {
+    let source = include_str!("../src/lib.rs");
+    for method in ["fn enter_critical_from_isr", "fn exit_critical_from_isr"] {
+        assert!(source.contains(method), "`{method}` is left at its no-op");
+    }
+}

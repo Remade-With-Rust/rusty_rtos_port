@@ -442,6 +442,17 @@ impl Port for XtensaPort {
         restore_interrupts(saved);
     }
 
+    /// The pair the kernel's `FromISR` calls take. The trait's default masks
+    /// nothing, which is right only where a handler cannot be interrupted; here
+    /// a level-1 handler can be, by levels 2 and 3.
+    fn enter_critical_from_isr(&self) -> u32 {
+        self.set_interrupt_mask_from_isr()
+    }
+
+    fn exit_critical_from_isr(&self, mask: u32) {
+        self.clear_interrupt_mask_from_isr(mask);
+    }
+
     fn in_isr(&self) -> bool {
         // `PS.INTLEVEL` above zero means an interrupt is being serviced.
         // This is weaker than ARM's `IPSR`: a task inside a critical
