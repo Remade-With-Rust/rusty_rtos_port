@@ -1,3 +1,5 @@
+//! What the kernel takes the RISC-V masks to mean, checked against a handler.
+//!
 //! A critical section must bound the memory accesses inside it.
 //!
 //! The machine timer writes a plain word; `main` polls that word, each read
@@ -38,6 +40,8 @@ static WORD: Word = Word(UnsafeCell::new(0));
 /// The same event through an atomic, which the compiler must re-read: it says
 /// the handler ran, whatever the plain word seemed to say.
 static FIRED: AtomicU32 = AtomicU32::new(0);
+/// Handlers entered in which the port did not say it was in one.
+static NOT_ISR: AtomicU32 = AtomicU32::new(0);
 
 fn set_timer(at: u64) {
     // SAFETY: the CLINT is mapped at a fixed address on QEMU `virt`.
@@ -50,6 +54,7 @@ fn set_timer(at: u64) {
 #[unsafe(export_name = "MachineTimer")]
 extern "C" fn machine_timer() {
     set_timer(u64::MAX);
+    NOT_ISR.fetch_add(u32::from(!PORT.in_isr()), Ordering::Relaxed);
     // SAFETY: the handler runs only outside `main`'s critical sections.
     #[expect(unsafe_code, reason = "the handler's half of the shared word")]
     unsafe {
@@ -124,11 +129,24 @@ fn main() -> ! {
         ),
     );
 
+    // `in_isr` picks which half of an API a caller takes, so a handler must
+    // read `true`; so may a task inside a section, and a task outside one
+    // must not.
+    let outside = PORT.in_isr();
+    PORT.enter_critical();
+    let inside = PORT.in_isr();
+    PORT.exit_critical();
+    let missed = NOT_ISR.load(Ordering::Relaxed);
+    let ok = missed == 0 && inside && !outside;
+    failed |= !ok;
+    let verdict = if ok { "ok  " } else { "FAIL" };
+    hprintln!("{} in_isr: handler missed={} section={} task={}", verdict, missed, inside, outside);
+
     if failed {
-        hprintln!("RESULT: FAIL -- a read left its critical section");
+        hprintln!("RESULT: FAIL -- a mask does not mean what the kernel takes it to");
         debug::exit(debug::EXIT_FAILURE);
     } else {
-        hprintln!("RESULT: PASS -- a section re-reads what a handler wrote between two");
+        hprintln!("RESULT: PASS -- sections bound their reads, and a handler knows it is one");
         debug::exit(debug::EXIT_SUCCESS);
     }
     loop {

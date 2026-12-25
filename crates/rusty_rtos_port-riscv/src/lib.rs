@@ -600,6 +600,27 @@ fn mask_interrupts() -> u32 {
 #[inline(always)]
 fn unmask_interrupts() {}
 
+/// Whether `mstatus.MIE` is clear: in a trap, or in a masked section.
+#[cfg(target_arch = "riscv32")]
+#[inline(always)]
+fn interrupts_masked(_nesting: &AtomicU32) -> bool {
+    let status: usize;
+    // SAFETY: reads a CSR; touches no memory and cannot fault at machine
+    // level.
+    #[expect(unsafe_code, reason = "reading mstatus")]
+    unsafe {
+        core::arch::asm!("csrr {0}, mstatus", out(reg) status, options(nomem, nostack));
+    }
+    status & 8 == 0
+}
+
+/// Off RISC-V the count is the only mask there is.
+#[cfg(not(target_arch = "riscv32"))]
+#[inline(always)]
+fn interrupts_masked(nesting: &AtomicU32) -> bool {
+    nesting.load(Ordering::Relaxed) != 0
+}
+
 /// Raise the machine software interrupt.
 #[cfg(target_arch = "riscv32")]
 #[expect(unsafe_code, reason = "raising an interrupt is a device write")]
@@ -724,7 +745,11 @@ impl Port for RiscvPort {
         // `true` -- and it is safe in the direction that matters, because a
         // task taking the from-ISR half of an API is sound where the
         // reverse would not be.
-        self.nesting.load(Ordering::Relaxed) != 0
+        //
+        // So the question is `mstatus.MIE`, not the nesting count: a trap
+        // enters with the count at zero, and a handler that read `false` here
+        // was sent down the task half, or refused the ISR one.
+        interrupts_masked(&self.nesting)
     }
 
     #[inline]
