@@ -208,6 +208,13 @@ fn cortex_m_tickless_cell_passes() {
     require("mps2-an385-qemu-tickless");
 }
 
+/// The same sleep against a wall clock, woken in the middle of ticks: the
+/// kernel's clock must not run slow for it.
+#[test]
+fn cortex_m_tickphase_cell_passes() {
+    require("mps2-an385-qemu-tickphase");
+}
+
 /// The kernel itself, on the cortex-m port.
 ///
 /// IGNORED: this cell does not compile in this checkout. It is the only

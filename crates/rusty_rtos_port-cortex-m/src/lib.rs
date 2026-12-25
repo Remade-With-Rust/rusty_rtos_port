@@ -65,6 +65,13 @@ const SYST_RVR: *mut u32 = 0xE000_E014 as *mut u32;
 const SYST_CVR: *mut u32 = 0xE000_E018 as *mut u32;
 /// Enable, tick interrupt, use the processor clock.
 const SYST_ENABLE: u32 = 0b111;
+/// Stopped, with the clock source left as it was. Clearing that bit as well
+/// changes what a stopped counter reads on QEMU, and the C keeps it too.
+#[cfg_attr(
+    not(target_arch = "arm"),
+    allow(dead_code, reason = "used only by the Arm-gated tickless path")
+)]
+const SYST_STOPPED: u32 = 0b110;
 /// `SysTick->CTRL.COUNTFLAG`: set if the counter reached zero since this
 /// register was last READ. Reading clears it, so it may only be read once
 /// per decision, and the value has to be kept in a local.
@@ -86,6 +93,12 @@ const SYST_MAX_RELOAD: u32 = 0x00FF_FFFF;
     allow(dead_code, reason = "used only by the Arm-gated tickless path")
 )]
 const PENDSTCLR: u32 = 1 << 25;
+/// `ICSR.PENDSTSET`, read: a SysTick exception is pending.
+#[cfg_attr(
+    not(target_arch = "arm"),
+    allow(dead_code, reason = "used only by the Arm-gated tickless path")
+)]
+const PENDSTSET: u32 = 1 << 26;
 
 /// `SCB->SHPR3`, which holds the priorities of SysTick and PendSV.
 const SHPR3: *mut u32 = 0xE000_ED20 as *mut u32;
@@ -750,9 +763,12 @@ pub fn stop_tick() {
 ///
 /// **It sleeps to a tick BOUNDARY, not for a whole number of ticks.** The
 /// window is what is left of the tick we are standing in, plus `want - 1`
-/// whole ones. Waking on the boundary is what lets the counter be restarted
-/// at full reload with the tick phase unchanged; sleeping `want` whole ticks
-/// from here would shift every later tick by a fraction of one, for ever.
+/// whole ones; sleeping `want` whole ticks from here would shift every later
+/// tick by a fraction of one, for ever. However the sleep ends, the counter is
+/// restarted for what is LEFT of the tick it ended in (`resume_tick`). It used
+/// to restart a full one, and a device often woken early ran slow by up to a
+/// tick a wake (`firmware/mps2-an385-qemu-tickphase`). What is still lost is the
+/// few dozen cycles in which the counter is stopped.
 ///
 /// **It clears the pending SysTick before returning.** The caller holds
 /// PRIMASK, so the exception was never taken -- but it is pending, and the
@@ -783,20 +799,20 @@ pub fn suppress_ticks_and_sleep(expected_idle_ticks: u64) -> u64 {
         return 0;
     }
 
-    // Stop the counter, capturing COUNTFLAG in the same breath: reading CSR
-    // CLEARS it, so this is the only chance to see whether the tick we are
-    // standing in has already expired.
-    let csr = read_reg(SYST_CSR);
-    write_reg(SYST_CSR, 0);
+    // Stop the counter. Whatever is left of the tick we are standing in is what
+    // the next tick is still owed, on every path out of here.
+    write_reg(SYST_CSR, SYST_STOPPED);
     let left = read_reg(SYST_CVR) & SYST_MAX_RELOAD;
 
-    // A tick is already owed, or we are exactly on a boundary with nothing
-    // left to measure from. Sleeping through an owed tick would lose it, so
-    // decline and let the handler deliver it.
-    if csr & SYST_COUNTFLAG != 0 || left == 0 {
-        write_reg(SYST_RVR, reload);
-        write_reg(SYST_CVR, 0);
-        write_reg(SYST_CSR, SYST_ENABLE);
+    // A tick is already owed, or we are exactly on a boundary with nothing left
+    // to measure from. Sleeping through an owed tick would lose it, so decline
+    // and let the handler deliver it.
+    //
+    // The pending bit, not COUNTFLAG: that one stays set from the last ordinary
+    // tick, which nobody reads it after, and declined the first sleep of every
+    // idle period.
+    if read_reg(ICSR) & PENDSTSET != 0 || left == 0 {
+        resume_tick(if left == 0 { per_tick } else { left }, reload);
         return 0;
     }
 
@@ -805,7 +821,8 @@ pub fn suppress_ticks_and_sleep(expected_idle_ticks: u64) -> u64 {
     // not an argument about the caller.
     let whole = want.saturating_sub(1).saturating_mul(per_tick);
     let total = left.saturating_add(whole).min(SYST_MAX_RELOAD);
-    write_reg(SYST_RVR, total.saturating_sub(1));
+    // Never zero, which would stop the counter and sleep for ever.
+    write_reg(SYST_RVR, total.saturating_sub(1).max(1));
     write_reg(SYST_CVR, 0);
     write_reg(SYST_CSR, SYST_ENABLE);
 
@@ -825,34 +842,72 @@ pub fn suppress_ticks_and_sleep(expected_idle_ticks: u64) -> u64 {
     }
 
     let woke = read_reg(SYST_CSR);
-    write_reg(SYST_CSR, 0);
+    write_reg(SYST_CSR, SYST_STOPPED);
     let remaining = read_reg(SYST_CVR) & SYST_MAX_RELOAD;
-
-    let slept = if woke & SYST_COUNTFLAG != 0 {
-        // The window ran to its end, so we are on a tick boundary and
-        // exactly `want` ticks have passed.
-        u64::from(want)
-    } else {
-        // Something else woke us early. Count only the ticks that COMPLETED
-        // -- reporting a part-tick would wind the kernel's clock past a wake
-        // time. The phase shifts by whatever is left of the tick we are in,
-        // which is the price of an early wake.
-        let elapsed = total.saturating_sub(remaining);
-        match elapsed.checked_sub(left) {
-            None => 0,
-            Some(after) => u64::from(after.checked_div(per_tick).unwrap_or(0).saturating_add(1)),
-        }
-    };
+    let expired = woke & SYST_COUNTFLAG != 0;
+    let (ticks, next) = account(left, total, per_tick, remaining, expired);
 
     // The suppressed ticks must not ALSO arrive as an exception the instant
     // the caller drops PRIMASK; the kernel is about to be told about them.
     write_reg(ICSR, PENDSTCLR);
+    resume_tick(next, reload);
 
-    write_reg(SYST_RVR, reload);
+    u64::from(ticks.min(want))
+}
+
+/// Start the counter so that the next tick is `next` cycles away and the ones
+/// after it are `reload + 1` apart.
+///
+/// This is how the C's `vPortSuppressTicksAndSleep` restarts too: the second
+/// write to LOAD is taken up when the counter next reaches zero. The first load
+/// happens a clock after the enable, so that write has to wait for it; QEMU shows
+/// the short tick lost when it does not.
+#[cfg(target_arch = "arm")]
+fn resume_tick(next: u32, reload: u32) {
+    write_reg(SYST_RVR, next.saturating_sub(1).max(1));
     write_reg(SYST_CVR, 0);
     write_reg(SYST_CSR, SYST_ENABLE);
+    // A clock or two. Bounded, because a hang here would be a far worse fault
+    // than one long tick.
+    for _ in 0..8 {
+        if read_reg(SYST_CVR) & SYST_MAX_RELOAD != 0 {
+            break;
+        }
+    }
+    write_reg(SYST_RVR, reload);
+}
 
-    slept
+/// What a sleep that began `left` cycles before a tick boundary amounted to: the
+/// whole ticks that passed, and the cycles to the next boundary.
+///
+/// `total` is the window the counter was given, `remaining` what it read after
+/// the wake, and `expired` whether it had been through zero, in which case it
+/// has started on a second window and `remaining` counts from there.
+///
+/// Only COMPLETED ticks are reported: a part-tick would wind the kernel's clock
+/// past a wake time. The part goes into the second number, so an early wake
+/// costs the clock nothing.
+#[cfg(any(target_arch = "arm", test))]
+fn account(left: u32, total: u32, per_tick: u32, remaining: u32, expired: bool) -> (u32, u32) {
+    // A counter that reads zero has just been started or has just finished.
+    let ran = if remaining == 0 {
+        0
+    } else {
+        total.saturating_sub(remaining)
+    };
+    let elapsed = if expired {
+        total.saturating_add(ran)
+    } else {
+        ran
+    };
+    match elapsed.checked_sub(left) {
+        None => (0, left.saturating_sub(elapsed)),
+        Some(after) => {
+            let into = after.checked_rem(per_tick).unwrap_or(0);
+            let whole = after.checked_div(per_tick).unwrap_or(0);
+            (whole.saturating_add(1), per_tick.saturating_sub(into))
+        }
+    }
 }
 
 /// Off ARM there is no SysTick to reprogram and no `wfi` to wait on, so the
@@ -924,6 +979,57 @@ pub unsafe fn start_first_task() -> ! {
             slot = in(reg) CURRENT_SP_SLOT.as_ptr(),
             options(noreturn),
         )
+    }
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::arithmetic_side_effects,
+    reason = "a test: an overflow panics, which is a failure report"
+)]
+mod tests {
+    use super::account;
+
+    /// A sleep, simulated a cycle at a time: the counter, the ticks a clock that
+    /// never stopped would have delivered, and the distance to its next one.
+    fn walk(left: u32, total: u32, per_tick: u32, wake_at: u32) -> ((u32, u32), (u32, u32)) {
+        let (mut count, mut expired) = (total, false);
+        let (mut to_tick, mut ticks) = (left, 0);
+        for _ in 0..wake_at {
+            count -= 1;
+            if count == 0 {
+                expired = true;
+            }
+            to_tick -= 1;
+            if to_tick == 0 {
+                ticks += 1;
+                to_tick = per_tick;
+            }
+            // The cycle after zero reloads.
+            if count == 0 {
+                count = total;
+            }
+        }
+        // At a full window the register still reads zero.
+        let remaining = if count == total { 0 } else { count };
+        (
+            account(left, total, per_tick, remaining, expired),
+            (ticks, to_tick),
+        )
+    }
+
+    /// Every wake in a window of three ticks, from every place in the first: the
+    /// ticks reported are those that passed, and the next one is where it was.
+    #[test]
+    fn a_sleep_costs_the_clock_nothing_wherever_it_ends() {
+        const PER_TICK: u32 = 12;
+        for left in 1..=PER_TICK {
+            let total = left + 2 * PER_TICK;
+            for wake_at in 0..total + PER_TICK {
+                let (got, want) = walk(left, total, PER_TICK, wake_at);
+                assert_eq!(got, want, "left {left}, woken after {wake_at}");
+            }
+        }
     }
 }
 

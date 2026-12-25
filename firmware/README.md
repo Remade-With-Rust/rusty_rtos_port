@@ -38,6 +38,7 @@ whole kill test.
 | `mps2-an385-qemu-kernel` | the Kernel chooses, driven by a tick |
 | `mps2-an385-qemu-preempt` | a blocking call made in the window a `give` opens parks the right task — 200/200, window closed |
 | `mps2-an385-qemu-tickless` | **401 SysTick interrupts -> 0, schedule unmoved** |
+| `mps2-an385-qemu-tickphase` | the tickless clock keeps wall time when the sleep is cut short: 600 early wakes, 200 ticks passed, 200 counted (5,400 before) |
 | `mps2-an505-qemu-mpu` | **an unprivileged task's four bad accesses, four refusals** (Cortex-M33, PMSAv8); two poisons FAIL |
 | `riscv32-qemu-switch` · `riscv32-qemu-preempt` | the same two on RV32; 201 switches, zero faults |
 | `riscv32-qemu-critical` | the masks mean what the kernel takes them to: a guarded read is bounded by its section, and a handler reads `in_isr` true |
