@@ -413,6 +413,9 @@ impl Port for XtensaPort {
         }
     }
 
+    /// In line on the speed profile and out of line under `small`, as the
+    /// RISC-V port's pair is; its `enter_critical` prices both.
+    #[cfg_attr(not(feature = "small"), inline)]
     fn enter_critical(&self) {
         let ps = mask_interrupts();
         // Only the OUTERMOST section's PS is kept: an inner `rsil` returns
@@ -429,6 +432,8 @@ impl Port for XtensaPort {
         }
     }
 
+    /// See [`XtensaPort::enter_critical`] for when this is in line.
+    #[cfg_attr(not(feature = "small"), inline)]
     fn exit_critical(&self) {
         // Interrupts are masked here, so this read-modify-write needs no
         // atomicity of its own.
@@ -441,10 +446,12 @@ impl Port for XtensaPort {
         }
     }
 
+    #[inline]
     fn set_interrupt_mask_from_isr(&self) -> u32 {
         mask_interrupts()
     }
 
+    #[inline]
     fn clear_interrupt_mask_from_isr(&self, saved: u32) {
         restore_interrupts(saved);
     }
@@ -452,10 +459,12 @@ impl Port for XtensaPort {
     /// The pair the kernel's `FromISR` calls take. The trait's default masks
     /// nothing, which is right only where a handler cannot be interrupted; here
     /// a level-1 handler can be, by levels 2 and 3.
+    #[inline]
     fn enter_critical_from_isr(&self) -> u32 {
         self.set_interrupt_mask_from_isr()
     }
 
+    #[inline]
     fn exit_critical_from_isr(&self, mask: u32) {
         self.clear_interrupt_mask_from_isr(mask);
     }

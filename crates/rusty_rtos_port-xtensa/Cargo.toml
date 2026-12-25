@@ -32,6 +32,9 @@ default = []
 # The original ESP32 reserves Software0 for its Bluetooth stack, so the
 # switching interrupt moves to Software1 there.
 esp32 = []
+# The FLASH profile, as `rusty_rtos_port-riscv`'s feature of the same name:
+# keeps the critical-section pair out of line (one body, a call per site).
+small = []
 
 [lints]
 workspace = true
