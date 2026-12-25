@@ -121,6 +121,16 @@ impl Context {
     }
 }
 
+/// Zero, without saying so to the compiler.
+///
+/// The nine zero words of a fresh context are one more than LLVM will write as
+/// stores on this target, so it called `memset` for them: about 45 instructions,
+/// most of them deciding how to start. A value it cannot see is nine stores.
+#[inline(always)]
+fn opaque_zero() -> usize {
+    core::hint::black_box(0)
+}
+
 /// Build the saved context of a task that has never run.
 ///
 /// `stack_top` is one past the highest usable byte; it is rounded down to
@@ -145,7 +155,6 @@ pub unsafe fn new_task_context(
     // version that did this in `u32` and wrote through a truncated address
     // the first time a host test called it.
     let top = (stack_top as usize) & !0xf;
-    let mut context = Context::new();
     // A fresh task resumes through a TRAMPOLINE, not straight into the
     // wrapper, and the reason is the calling convention.
     //
@@ -159,12 +168,15 @@ pub unsafe fn new_task_context(
     //
     // So the entry point and its two arguments travel in `s0`-`s2`, and
     // three `mv` instructions put them where the ABI expects.
-    context.ra = (kairos_riscv_trampoline as *const ()) as usize;
-    context.sp = top;
-    context.s[0] = wrapper as *const () as usize;
-    context.s[1] = task_fn;
-    context.s[2] = param;
-    context
+    let entry = wrapper as *const () as usize;
+    let z = opaque_zero();
+    Context {
+        ra: (kairos_riscv_trampoline as *const ()) as usize,
+        sp: top,
+        s: [entry, task_fn, param, z, z, z, z, z, z, z, z, z],
+        mepc: z,
+        mstatus: z,
+    }
 }
 
 #[cfg(target_arch = "riscv32")]
@@ -318,17 +330,17 @@ pub unsafe fn new_task_context_preemptive(
     param: usize,
     stack_top: *mut u8,
 ) -> Context {
-    let mut context = Context::new();
-    context.ra = (kairos_riscv_trampoline_trap as *const ()) as usize;
-    context.sp = (stack_top as usize) & !0xf;
+    let z = opaque_zero();
     // The arguments travel in `s1`/`s2` for the same reason as the
     // cooperative path: a switch restores only the callee-saved set, and a
     // `extern "C"` function reads its arguments from the caller-saved one.
-    context.s[1] = task_fn;
-    context.s[2] = param;
-    context.mepc = (wrapper as *const ()) as usize;
-    context.mstatus = FRESH_MSTATUS;
-    context
+    Context {
+        ra: (kairos_riscv_trampoline_trap as *const ()) as usize,
+        sp: (stack_top as usize) & !0xf,
+        s: [z, task_fn, param, z, z, z, z, z, z, z, z, z],
+        mepc: (wrapper as *const ()) as usize,
+        mstatus: FRESH_MSTATUS,
+    }
 }
 
 /// The switch itself.
