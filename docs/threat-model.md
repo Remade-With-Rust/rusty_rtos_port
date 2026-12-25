@@ -103,7 +103,9 @@ QEMU and S3 cells exercise the real ones.
 
 *Mitigation:* a thread is frozen only by the tick thread holding the
 critical-section lock that every kernel and heap call also takes, so a frozen
-thread never holds a lock of ours. On Unix the target parks itself in a
+thread holds no lock of ours but its own run permit's, which nobody waits for:
+a grant to a frozen thread thaws it, and its slot's next occupant gets a permit
+of its own. On Unix the target parks itself in a
 `SIGUSR1` handler that touches only atomics and async-signal-safe calls, with
 `SIGUSR2` blocked until it is inside `sigsuspend`, which closes the lost
 wake-up.
