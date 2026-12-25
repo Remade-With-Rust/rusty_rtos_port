@@ -114,6 +114,11 @@ pub static CURRENT_SP_SLOT: AtomicUsize = AtomicUsize::new(0);
 /// block and must not enable interrupts.
 type Scheduler = extern "C" fn();
 
+/// The installed [`Scheduler`], or `0` for none. `PendSV` reads it and calls it.
+///
+/// Only [`set_scheduler`] writes it, so a value that is not `0` is a function of
+/// that type. The store there is the publication; the reader is an exception on
+/// the same core, which needs no barrier to see it.
 static SCHEDULER: AtomicUsize = AtomicUsize::new(0);
 
 /// Install the function `PendSV` calls to pick the next task.
@@ -121,25 +126,6 @@ static SCHEDULER: AtomicUsize = AtomicUsize::new(0);
 /// Call it once, before the first task starts.
 pub fn set_scheduler(f: Scheduler) {
     SCHEDULER.store(f as usize, Ordering::SeqCst);
-}
-
-/// Called from `PendSV`. Not public API; `extern "C"` so the asm can reach
-/// it by symbol.
-///
-/// # Safety
-/// Runs in exception context with the switch half-done.
-#[expect(unsafe_code, reason = "the asm reaches this by symbol")]
-#[unsafe(no_mangle)]
-extern "C" fn kairos_pick_next() {
-    let f = SCHEDULER.load(Ordering::SeqCst);
-    if f != 0 {
-        // SAFETY: `SCHEDULER` only ever holds a value written by
-        // `set_scheduler`, whose parameter type is exactly this signature,
-        // and `0` is checked above as the "none installed" case.
-        #[expect(unsafe_code, reason = "the installed scheduler callback")]
-        let f: Scheduler = unsafe { core::mem::transmute::<usize, Scheduler>(f) };
-        f();
-    }
 }
 
 // The context switch. This is the whole reason the crate is allowed unsafe.
@@ -174,7 +160,7 @@ extern "C" fn kairos_pick_next() {
 #[cfg(target_arch = "arm")]
 #[expect(unsafe_code, reason = "the context switch itself: see UNSAFE.md")]
 mod pendsv {
-    use super::CURRENT_SP_SLOT;
+    use super::{CURRENT_SP_SLOT, SCHEDULER};
 
     /// Push the outgoing task's registers below `r0`. Clobbers the flags.
     #[cfg(not(target_abi = "eabihf"))]
@@ -239,8 +225,13 @@ mod pendsv {
         "    str   r0, [r2]",
         "2:",
         // Ask the scheduler for the next task. It rewrites CURRENT_SP_SLOT.
+        // With none installed the slot stands and the same task comes back.
         "    push  {{r3, lr}}",
-        "    bl    kairos_pick_next",
+        "    ldr   r1, ={scheduler}",
+        "    ldr   r1, [r1]",
+        "    cbz   r1, 1f",
+        "    blx   r1",
+        "1:",
         "    pop   {{r3, lr}}",
         // Restore the incoming task.
         "    ldr   r2, [r3]",
@@ -253,6 +244,7 @@ mod pendsv {
         "3:",
         "    bx    lr",
         slot = sym CURRENT_SP_SLOT,
+        scheduler = sym SCHEDULER,
     );
 }
 
