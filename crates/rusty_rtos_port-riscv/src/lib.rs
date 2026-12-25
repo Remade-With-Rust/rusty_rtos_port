@@ -559,7 +559,7 @@ impl RiscvPort {
 /// `old & 8 != 0` followed by `u32::from` compiled to `slli 0x1c` + `srli 0x1f`.
 /// Masking in place is one `andi 8`.
 ///
-/// Neither this nor [`unmask_interrupts`] says `nomem`, and that is load
+/// None of this, [`unmask_interrupts`] and [`restore_interrupts`] says `nomem`, and that is load
 /// bearing. The CSR write touches no memory, but it decides who else may, so
 /// the compiler must not carry an access across it. With `nomem` it did: a
 /// plain word read inside a section in a loop was read once, before the loop
@@ -590,6 +590,25 @@ fn unmask_interrupts() {
     }
 }
 
+/// Put `mstatus.MIE` back to what [`mask_interrupts`] answered: set it for `8`,
+/// leave it for `0`. A compiler barrier, as that is and for the same reason.
+///
+/// The old bit is the operand of the write, not the condition of one: `csrs`
+/// with a zero source sets nothing. That is one instruction for both answers
+/// where testing it cost a branch and then the write.
+///
+/// `was` must be `0` or `8`; any other bit would be set in `mstatus` as well.
+#[cfg(target_arch = "riscv32")]
+#[inline(always)]
+fn restore_interrupts(was: u32) {
+    // SAFETY: sets the global interrupt-enable bit or nothing, by the contract
+    // above; cannot fault at machine level.
+    #[expect(unsafe_code, reason = "the critical section is an mstatus write")]
+    unsafe {
+        core::arch::asm!("csrs mstatus, {0}", in(reg) was, options(nostack));
+    }
+}
+
 #[cfg(not(target_arch = "riscv32"))]
 #[inline(always)]
 fn mask_interrupts() -> u32 {
@@ -599,6 +618,10 @@ fn mask_interrupts() -> u32 {
 #[cfg(not(target_arch = "riscv32"))]
 #[inline(always)]
 fn unmask_interrupts() {}
+
+#[cfg(not(target_arch = "riscv32"))]
+#[inline(always)]
+fn restore_interrupts(_was: u32) {}
 
 /// Whether `mstatus.MIE` is clear: in a trap, or in a masked section.
 #[cfg(target_arch = "riscv32")]
@@ -719,9 +742,8 @@ impl Port for RiscvPort {
         self.nesting.store(n, Ordering::Relaxed);
         if n == 0 {
             self.exits.fetch_add(1, Ordering::Relaxed);
-            if self.was_enabled.load(Ordering::Relaxed) != 0 {
-                unmask_interrupts();
-            }
+            // Only ever written by `enter_critical`, from `mask_interrupts`.
+            restore_interrupts(self.was_enabled.load(Ordering::Relaxed));
         }
     }
 
@@ -732,6 +754,9 @@ impl Port for RiscvPort {
 
     #[inline]
     fn clear_interrupt_mask_from_isr(&self, saved: u32) {
+        // Tested, where `exit_critical` writes unconditionally: this half runs
+        // in handlers, where the mask was already set and the test is all it
+        // costs (one instruction less than the write; one more when it was not).
         if saved != 0 {
             unmask_interrupts();
         }
