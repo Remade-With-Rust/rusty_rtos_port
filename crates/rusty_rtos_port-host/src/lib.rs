@@ -246,10 +246,19 @@ mod backend {
     //! stands, which is what makes preemption possible at all.
 
     use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::System::Diagnostics::Debug::{CONTEXT, GetThreadContext};
     use windows_sys::Win32::System::Threading::{ResumeThread, SuspendThread};
 
     /// Is preemption available on this platform?
     pub const PREEMPTIVE: bool = true;
+
+    /// `CONTEXT_INTEGER`: which registers to read. Any would do.
+    #[cfg(target_arch = "x86_64")]
+    use windows_sys::Win32::System::Diagnostics::Debug::CONTEXT_INTEGER_AMD64 as CONTEXT_INTEGER;
+    #[cfg(target_arch = "aarch64")]
+    use windows_sys::Win32::System::Diagnostics::Debug::CONTEXT_INTEGER_ARM64 as CONTEXT_INTEGER;
+    #[cfg(target_arch = "x86")]
+    use windows_sys::Win32::System::Diagnostics::Debug::CONTEXT_INTEGER_X86 as CONTEXT_INTEGER;
 
     /// The OS handle a `JoinHandle` owns.
     ///
@@ -262,16 +271,39 @@ mod backend {
         join.as_raw_handle() as u64
     }
 
+    /// A thread's registers, at the 16-byte alignment the call insists on and
+    /// `windows-sys` does not give the type.
+    #[repr(C, align(16))]
+    struct Registers(CONTEXT);
+
     /// Freeze the thread. `false` if it could not be.
+    ///
+    /// It has stopped by the time this answers. `SuspendThread` only asks: on a
+    /// second core the thread can run on for a while after it returns, with
+    /// the CPU already granted to somebody else. Reading the thread's registers
+    /// waits for the suspension to take effect, which is why FreeRTOS's Win32
+    /// port reads them and throws them away too.
     #[expect(unsafe_code, reason = "suspending a thread is a syscall")]
     pub fn freeze(handle: u64) -> bool {
         if handle == 0 {
             return false;
         }
-        // SAFETY: `handle` came from `current_thread` above and is a real
+        // SAFETY: `handle` came from `thread_handle_of` above and is a real
         // thread handle this process owns.
-        let previous = unsafe { SuspendThread(handle as HANDLE) };
-        previous != u32::MAX
+        if unsafe { SuspendThread(handle as HANDLE) } == u32::MAX {
+            return false;
+        }
+        // SAFETY: `CONTEXT` is integers and arrays of them; all zeroes is a
+        // value of it.
+        let mut registers: Registers = unsafe { core::mem::zeroed() };
+        registers.0.ContextFlags = CONTEXT_INTEGER;
+        // SAFETY: the handle as above, and an aligned `CONTEXT` of our own.
+        if unsafe { GetThreadContext(handle as HANDLE, &raw mut registers.0) } == 0 {
+            // It cannot be shown to have stopped, so it was not frozen.
+            thaw(handle);
+            return false;
+        }
+        true
     }
 
     /// Thaw the thread. `false` if it could not be.
@@ -1453,6 +1485,43 @@ mod tests {
     #[test]
     fn the_thread_identity_is_never_the_free_marker() {
         assert_ne!(me(), 0, "zero means the lock is free");
+    }
+
+    /// `freeze` answers when the thread HAS stopped, not when it has been asked
+    /// to: the ticker hands the CPU to the next task on that answer.
+    #[test]
+    fn a_frozen_thread_has_already_stopped() {
+        static COUNT: AtomicU64 = AtomicU64::new(0);
+        static STOP: AtomicBool = AtomicBool::new(false);
+        if !backend::PREEMPTIVE || cfg!(miri) {
+            return;
+        }
+        let join = std::thread::spawn(|| {
+            while !STOP.load(Ordering::Relaxed) {
+                COUNT.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        let handle = backend::thread_handle_of(&join);
+        let mut moved = 0;
+        let mut rounds = 0;
+        let start = std::time::Instant::now();
+        while rounds < 3_000 && start.elapsed() < Duration::from_secs(3) {
+            rounds += 1;
+            let before = COUNT.load(Ordering::SeqCst);
+            while COUNT.load(Ordering::SeqCst) == before {
+                std::thread::yield_now();
+            }
+            assert!(backend::freeze(handle), "freeze refused a running thread");
+            let at_freeze = COUNT.load(Ordering::SeqCst);
+            for _ in 0..2_000 {
+                std::hint::spin_loop();
+            }
+            moved += u32::from(COUNT.load(Ordering::SeqCst) != at_freeze);
+            assert!(backend::thaw(handle));
+        }
+        STOP.store(true, Ordering::Relaxed);
+        join.join().unwrap();
+        assert_eq!(moved, 0, "ran on after `freeze` answered, of {rounds}");
     }
 
     /// `Kernel::port_yield` counts the yield and then asks for it, so counting
