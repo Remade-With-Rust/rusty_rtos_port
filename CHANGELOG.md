@@ -3,6 +3,32 @@
 Security-relevant changes are called out under **Security** (hardening gate
 H-38). Versions follow SemVer; in 0.x a minor bump may break the API.
 
+## Unreleased
+
+### Fixed
+- `rusty_rtos_port-cortex-m`: `PendSV` saves the FPU state on a hard-float
+  target. It did not, on targets the docs offered: `s16`-`s31` leaked between
+  tasks and a task could return through a frame of the wrong size.
+- `rusty_rtos_port-riscv`: the interrupt masks are compiler barriers; a guarded
+  read could be moved out of its section. `in_isr` answers true in a handler.
+- `rusty_rtos_port-xtensa`: the kernel's `FromISR` calls mask nested interrupts.
+- `rusty_rtos_port-cortex-m`: tickless idle keeps the tick's phase when a sleep
+  ends early, and no longer declines the first sleep of an idle period.
+- `rusty_rtos_port-esp-radio`: a deleted task's slot, stack and semaphore are
+  given back; the RISC-V arm builds a context the trap switch can enter.
+- `rusty_rtos_port-host`: a slot can be reused though its last thread froze
+  holding its permit; on Windows a frozen thread has stopped when `freeze`
+  says so.
+- `rusty_rtos_port-cortex-m`, `-host`: a kernel yield is counted once.
+
+### Changed
+- Fewer instructions in the critical sections, masks and switches of every
+  port: see `docs/LEDGER.md`.
+
+### Added
+- `rusty_rtos_port-cortex-m`, `-xtensa`: a `small` feature, as the RISC-V
+  port's, now that their critical pairs are in line by default.
+
 ## 0.3.2 — 2026-10-04
 
 The host port's Linux slot fix and its two-core hook, and the RISC-V port's
