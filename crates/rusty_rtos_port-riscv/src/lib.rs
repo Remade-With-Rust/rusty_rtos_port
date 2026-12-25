@@ -197,21 +197,28 @@ extern "C" fn kairos_riscv_trampoline_trap() {}
 #[cfg(target_arch = "riscv32")]
 #[expect(unsafe_code, reason = "the context switch itself")]
 #[inline(always)]
-#[allow(
-    clippy::unwrap_or_default,
-    reason = "`Default` for raw pointers is Rust 1.88 and the MSRV is 1.85; `allow`, not `expect`, because only clippys that know the impl fire it"
-)]
 pub unsafe fn switch_context(current: Option<*mut Context>, next: *const Context) {
+    // Two entries, not a null pointer tested in the asm: a caller nearly always
+    // knows which it has, and then nothing is tested anywhere.
+    //
     // SAFETY: the contract above. `kairos_riscv_switch` writes the outgoing
-    // registers through `a0` and loads the incoming ones from `a1`; it never
+    // registers through `a0` and loads the incoming ones from `a1`;
+    // `kairos_riscv_resume` is its second half and reads `a1` alone. Neither
     // touches memory outside those two structs.
     unsafe {
-        core::arch::asm!(
-            "call kairos_riscv_switch",
-            in("a0") current.unwrap_or(core::ptr::null_mut()),
-            in("a1") next,
-            clobber_abi("C"),
-        );
+        match current {
+            Some(current) => core::arch::asm!(
+                "call kairos_riscv_switch",
+                in("a0") current,
+                in("a1") next,
+                clobber_abi("C"),
+            ),
+            None => core::arch::asm!(
+                "call kairos_riscv_resume",
+                in("a1") next,
+                clobber_abi("C"),
+            ),
+        }
     }
 }
 
@@ -230,7 +237,7 @@ pub unsafe fn switch_context(_current: Option<*mut Context>, _next: *const Conte
 /// # Why this is a second function and not a flag on the first
 ///
 /// [`switch_context`] resumes a task by RETURNING to its `ra`. That is
-/// exactly right at a call site, and it is what makes a cooperative yield 30
+/// exactly right at a call site, and it is what makes a cooperative yield 29
 /// instructions against FreeRTOS's 83.
 ///
 /// It is wrong inside a trap. A trap is left with `mret`, which restores
@@ -334,13 +341,12 @@ mod asm {
         ".global kairos_riscv_switch",
         ".type kairos_riscv_switch, @function",
         "kairos_riscv_switch:",
-        // a0 = *mut Context for the outgoing task, or null.
+        // a0 = *mut Context for the outgoing task.
         // a1 = *const Context for the incoming task.
         //
         // Fourteen words, in the order `Context` declares them: ra, sp,
         // then s0-s11. `#[repr(C)]` is what makes that order a contract
         // rather than a coincidence.
-        "  beqz  a0, 2f",
         "  sw    ra, 0(a0)",
         "  sw    sp, 4(a0)",
         "  sw    s0, 8(a0)",
@@ -355,7 +361,11 @@ mod asm {
         "  sw    s9, 44(a0)",
         "  sw    s10, 48(a0)",
         "  sw    s11, 52(a0)",
-        "2:",
+        // Falls through: a second entry, for an outgoing task that is being
+        // discarded and has nowhere to be saved.
+        ".global kairos_riscv_resume",
+        ".type kairos_riscv_resume, @function",
+        "kairos_riscv_resume:",
         "  lw    ra, 0(a1)",
         "  lw    sp, 4(a1)",
         "  lw    s0, 8(a1)",
@@ -371,6 +381,7 @@ mod asm {
         "  lw    s10, 48(a1)",
         "  lw    s11, 52(a1)",
         "  ret",
+        ".size kairos_riscv_resume, . - kairos_riscv_resume",
         ".size kairos_riscv_switch, . - kairos_riscv_switch",
         // A fresh task lands here rather than in its entry point, because
         // the switch restores callee-saved registers and the C ABI passes
