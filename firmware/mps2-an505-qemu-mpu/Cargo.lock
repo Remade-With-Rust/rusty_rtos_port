@@ -161,18 +161,18 @@ dependencies = [
 
 [[package]]
 name = "rusty_rtos_core"
-version = "0.2.3"
+version = "0.2.8"
 
 [[package]]
 name = "rusty_rtos_kernel-core"
-version = "0.3.0"
+version = "0.3.4"
 dependencies = [
  "rusty_rtos_core",
 ]
 
 [[package]]
 name = "rusty_rtos_port-cortex-m"
-version = "0.3.0"
+version = "0.3.3"
 dependencies = [
  "rusty_rtos_core",
 ]
