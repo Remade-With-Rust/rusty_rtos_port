@@ -39,7 +39,7 @@
 //! Every use is fenced with `#[expect(unsafe_code)]` and a justification.
 //! See `UNSAFE.md`.
 
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU32, Ordering, compiler_fence};
 
 use rusty_rtos_core::isr::Woken;
 use rusty_rtos_core::port::Port;
@@ -679,15 +679,23 @@ fn interrupts_masked(nesting: &AtomicU32) -> bool {
 }
 
 /// Raise the machine software interrupt.
+///
+/// A compiler barrier on both sides. The switch happens inside this call, so
+/// what the task wrote before it must be in memory for whoever runs next, and
+/// what it reads after it must be read again. A volatile write orders neither:
+/// without the fences a plain write before a request was dropped because
+/// another one followed it (`firmware/riscv32-qemu-preempt`).
 #[cfg(target_arch = "riscv32")]
 #[expect(unsafe_code, reason = "raising an interrupt is a device write")]
 #[inline]
 pub fn raise_switch() {
+    compiler_fence(Ordering::SeqCst);
     // SAFETY: `CLINT_MSIP` is the CLINT's software-interrupt register for
     // hart 0 on this machine; writing 1 raises it and nothing else.
     unsafe {
         (CLINT_MSIP as *mut u32).write_volatile(1);
     }
+    compiler_fence(Ordering::SeqCst);
 }
 
 /// Clear the machine software interrupt. The handler must do this first.

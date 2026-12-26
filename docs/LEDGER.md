@@ -32,9 +32,11 @@ line: M3 `switch` 176,026 -> 204,020, `switch_self` 88,014 -> 102,011,
 28,017 -> 32,013; M4F moved by the same amounts. The entry below
 calls `#[inline]` on `pend_switch` refuted at 0; it is load bearing now.
 
-**Open.** RISC-V `raise_switch` is the same bare volatile write. The same three
-lines compiled for rv32imac lose their first plain store as well. Found by the
-sibling question, not fixed here.
+**The same on RISC-V, fixed after (2026-12-26).** `raise_switch` was the same bare
+volatile write. `firmware/riscv32-qemu-preempt` now makes twenty requests between
+two plain writes: 20 of 20 were not seen by the interrupt, and with a
+`compiler_fence` on each side 0 are. Cost: none, all 19 rv32 rows and anchors are
+identical; `raise_switch` already said `#[inline]`.
 
 **Not known.** The tickless check aims a second timer at one or two
 instructions, so its 5 in 1,000 belongs to this build and this emulator, not to
