@@ -39,7 +39,9 @@
 //! Every use is fenced with `#[expect(unsafe_code)]` and a justification.
 //! See `UNSAFE.md`.
 
-use core::sync::atomic::{AtomicU32, Ordering, compiler_fence};
+#[cfg(target_arch = "riscv32")]
+use core::sync::atomic::compiler_fence;
+use core::sync::atomic::{AtomicU32, Ordering};
 
 use rusty_rtos_core::isr::Woken;
 use rusty_rtos_core::port::Port;
