@@ -841,8 +841,12 @@ pub fn suppress_ticks_and_sleep(expected_idle_ticks: u64) -> u64 {
         }
     }
 
-    let woke = read_reg(SYST_CSR);
+    // Stop it, and only then ask whether it went through zero. Reading COUNTFLAG
+    // clears it and writing this register does not, so in the other order a count
+    // that reached zero between the two was seen by neither, and the whole sleep
+    // was lost from the clock. The C stops it first for the same reason.
     write_reg(SYST_CSR, SYST_STOPPED);
+    let woke = read_reg(SYST_CSR);
     let remaining = read_reg(SYST_CVR) & SYST_MAX_RELOAD;
     let expired = woke & SYST_COUNTFLAG != 0;
     let (ticks, next) = account(left, total, per_tick, remaining, expired);

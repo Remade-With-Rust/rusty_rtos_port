@@ -25,6 +25,8 @@ const PER_TICK: u32 = 25_000;
 const T0: *mut u32 = 0x4000_0000 as *mut u32;
 const T1: *mut u32 = 0x4000_1000 as *mut u32;
 const T1_IRQ: Irq = Irq(9);
+/// `SysTick->VAL`, to aim a wake at the end of a window.
+const SYST_CVR: *const u32 = 0xE000_E018 as *const u32;
 
 #[derive(Clone, Copy)]
 struct Irq(u16);
@@ -125,6 +127,23 @@ fn main() -> ! {
         sleep(5);
     }
     ok &= check("full windows", from, ticks);
+
+    // Woken by the other timer just as the window ends, one cycle later each
+    // time and five times over, so that in some of them the count reaches zero after the wake and
+    // before the port has stopped it. A window lost there is five ticks.
+    let mut lost = 0;
+    for aim in (0..200).cycle().take(1_000) {
+        let (from, ticks) = (now(), TICKS.load(Relaxed));
+        // SAFETY: a core register.
+        let left = unsafe { SYST_CVR.read_volatile() };
+        wake_in(left + 4 * PER_TICK + aim - 150);
+        sleep(5);
+        let wall = now().wrapping_sub(from) / PER_TICK;
+        let counted = TICKS.load(Relaxed).wrapping_sub(ticks);
+        lost += u32::from(wall > counted + 1);
+    }
+    hprintln!("windows lost to a wake at their end = {} of 1000 (0)", lost);
+    ok &= lost == 0;
 
     // Ordinary ticks were taken and none is owed: this must sleep, not decline.
     let t = TICKS.load(Relaxed);

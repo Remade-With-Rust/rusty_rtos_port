@@ -13,7 +13,9 @@ H-38). Versions follow SemVer; in 0.x a minor bump may break the API.
   read could be moved out of its section. `in_isr` answers true in a handler.
 - `rusty_rtos_port-xtensa`: the kernel's `FromISR` calls mask nested interrupts.
 - `rusty_rtos_port-cortex-m`: tickless idle keeps the tick's phase when a sleep
-  ends early, and no longer declines the first sleep of an idle period.
+  ends early, and no longer declines the first sleep of an idle period. A
+  window that ran out between the wake and the stopping of the counter is no
+  longer lost from the clock.
 - `rusty_rtos_port-esp-radio`: a deleted task's slot, stack and semaphore are
   given back; the RISC-V arm builds a context the trap switch can enter.
 - `rusty_rtos_port-host`: a slot can be reused though its last thread froze
