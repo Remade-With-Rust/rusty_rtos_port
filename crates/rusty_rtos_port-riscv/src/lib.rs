@@ -199,19 +199,21 @@ extern "C" fn kairos_riscv_trampoline_trap() {}
 /// Swap the running task.
 ///
 /// Called from inside the switching trap. `current` is where the outgoing
-/// task's registers are written — `None` when it is being discarded — and
+/// task's registers are written — `None`, or null, when it is discarded — and
 /// `next` is the task to resume.
 ///
 /// # Safety
 ///
-/// Both pointers must be valid, and `next` must hold a context built by
+/// `current`, unless it is `None` or null, must be valid for writing a
+/// [`Context`]. `next` must be valid, and must hold a context built by
 /// [`new_task_context`] or written by a previous call to this.
 #[cfg(target_arch = "riscv32")]
 #[expect(unsafe_code, reason = "the context switch itself")]
 #[inline(always)]
 pub unsafe fn switch_context(current: Option<*mut Context>, next: *const Context) {
-    // Two entries, not a null pointer tested in the asm: a caller nearly always
-    // knows which it has, and then nothing is tested anywhere.
+    // Two entries, and the choice made here rather than in the asm: a caller
+    // nearly always knows what it has, and then nothing is tested anywhere. A
+    // pointer the compiler cannot see through costs it one branch.
     //
     // SAFETY: the contract above. `kairos_riscv_switch` writes the outgoing
     // registers through `a0` and loads the incoming ones from `a1`;
@@ -219,13 +221,13 @@ pub unsafe fn switch_context(current: Option<*mut Context>, next: *const Context
     // touches memory outside those two structs.
     unsafe {
         match current {
-            Some(current) => core::arch::asm!(
+            Some(current) if !current.is_null() => core::arch::asm!(
                 "call kairos_riscv_switch",
                 in("a0") current,
                 in("a1") next,
                 clobber_abi("C"),
             ),
-            None => core::arch::asm!(
+            _ => core::arch::asm!(
                 "call kairos_riscv_resume",
                 in("a1") next,
                 clobber_abi("C"),

@@ -60,8 +60,9 @@ that is genuinely different, because a RISC-V trap saves nothing.
 | item | what it does | why it is sound |
 |---|---|---|
 | `new_task_context` | Fills a `Context` and points `ra` at the trampoline | Writes nothing through the stack pointer: it only rounds `stack_top` down to the ABI's 16-byte alignment and records it. The arguments travel in `s1`/`s2` because a switch restores only the callee-saved set. |
-| `kairos_riscv_switch` (`global_asm!` in `mod asm`) | Fourteen stores, fourteen loads, `ret` | `ra`, `sp` and `s0`–`s11` are exactly the registers a trap does not preserve. `#[repr(C)]` on `Context` is what makes the offsets a contract rather than a coincidence, and a null outgoing pointer is tested first. |
-| `switch_context` | `call` into the above | Documented `unsafe fn`: both pointers must be valid and `next` must be a context this port built. |
+| `kairos_riscv_switch` (`global_asm!` in `mod asm`) | Fourteen stores, fourteen loads, `ret` | `ra`, `sp` and `s0`–`s11` are exactly the registers a trap does not preserve. `#[repr(C)]` on `Context` is what makes the offsets a contract rather than a coincidence, and the stores go through `a0` untested, so nothing but `switch_context` may call it. |
+| `kairos_riscv_resume` (the same `global_asm!`) | The second half of the above, entered on its own: fourteen loads, `ret` | For an outgoing task that is discarded. It reads `a1` and never looks at `a0`. |
+| `switch_context` | `call` into one of the two above | Documented `unsafe fn`: `current` must be valid unless it is `None` or null, `next` must be valid and a context this port built. The null test is here, in Rust, and sends a null to `kairos_riscv_resume`; `firmware/riscv32-qemu-switch` hangs without it. |
 
 ### 3. The PREEMPTIVE context switch
 
