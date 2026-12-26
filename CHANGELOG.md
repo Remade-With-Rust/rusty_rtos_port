@@ -22,6 +22,8 @@ H-38). Versions follow SemVer; in 0.x a minor bump may break the API.
   holding its permit; on Windows a frozen thread has stopped when `freeze`
   says so.
 - `rusty_rtos_port-cortex-m`, `-host`: a kernel yield is counted once.
+- `rusty_rtos_port-cortex-m`: `pend_switch` and `init_stack` are compiler
+  barriers; a plain write in front of a yield could be dropped.
 
 ### Changed
 - Fewer instructions in the critical sections, masks and switches of every

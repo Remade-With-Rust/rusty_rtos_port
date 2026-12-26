@@ -9,11 +9,12 @@ cargo run --release        # qemu-system-arm, no hardware
 
 ```text
 switches observed   200
-task A resumptions  100
+task A resumptions  80
 task B resumptions  100
-ticks               200
+ticks               180
       ok    every word of both stacks survived every switch
       ok    the switcher ran to completion
+      ok    a plain write before a yield is there for the switch
       ok    task A ran
       ok    task B ran
       ok    neither task starved (round robin, within 3x)
@@ -49,6 +50,17 @@ the callee-saved registers":
       corrupted witness word index 0
 RESULT: FAIL -- 4 check(s) failed        QEMU exit code: 1
 ```
+
+And with the compiler fences taken out of `pend_switch` (this cell is an LTO
+build, so the yield is in line and the compiler sees the write after it):
+
+```text
+      FAIL  a plain write before a yield is there for the switch
+RESULT: FAIL -- 1 check(s) failed
+```
+
+Task A makes twenty yields of its own for that check, which is why it counts
+fewer resumptions than ticks.
 
 ## The bug it cost to get here, worth writing down
 

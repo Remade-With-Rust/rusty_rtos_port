@@ -66,6 +66,17 @@ static LAPS_B: AtomicU32 = AtomicU32::new(0);
 /// Set by a task that finds its own stack damaged; the word index, +1.
 static CORRUPT: AtomicU32 = AtomicU32::new(0);
 
+/// A plain word a task leaves for the scheduler: no atomic, no volatile, which
+/// is what a first stack frame and the kernel's own data are.
+struct Plain(core::cell::UnsafeCell<u32>);
+// SAFETY: one core, and the yield decides who has it.
+unsafe impl Sync for Plain {}
+static MAIL: Plain = Plain(core::cell::UnsafeCell::new(0));
+/// The last thing, not zero, that the scheduler found there.
+static DELIVERED: AtomicU32 = AtomicU32::new(0);
+/// Yields that took effect before the write in front of them.
+static UNDELIVERED: AtomicU32 = AtomicU32::new(0);
+
 static PORT: CortexMPort = CortexMPort::new();
 
 /// The round robin `PendSV` calls. Runs in exception context.
@@ -79,6 +90,29 @@ extern "C" fn pick_next() {
     };
     CURRENT_SP_SLOT.store(slot as usize, Ordering::Relaxed);
     SWITCHES.fetch_add(1, Ordering::Relaxed);
+    // SAFETY: an exception on the one core; the task is not in the middle of it.
+    let mail = unsafe { MAIL.0.get().read() };
+    // Zero is a tick that came after the task had cleared it.
+    if mail != 0 {
+        DELIVERED.store(mail, Ordering::Relaxed);
+    }
+}
+
+/// Write a plain word, yield, write it again. The switch happens inside the
+/// yield, so the first write has to be there for it: without a compiler barrier
+/// in `pend_switch` the second makes the first dead, and it is never made.
+#[inline(never)]
+fn writes_reach_the_switch(mail: *mut u32) {
+    for round in 1..=20 {
+        // SAFETY: `MAIL`, which only the exception inside the yield reads.
+        unsafe { mail.write(round) };
+        pend_switch();
+        // SAFETY: as above.
+        unsafe { mail.write(0) };
+        if DELIVERED.load(Ordering::Relaxed) != round {
+            UNDELIVERED.fetch_add(1, Ordering::Relaxed);
+        }
+    }
 }
 
 /// The body both tasks run, with `id` deciding the pattern it writes.
@@ -95,6 +129,9 @@ extern "C" fn task(id: usize) -> ! {
     // A value that must live in a callee-saved register across the loop.
     let mut sentinel: usize = 0xC0DE_0000 | id;
     let mut seen = 0u32;
+    if id == 0 {
+        writes_reach_the_switch(MAIL.0.get());
+    }
 
     loop {
         let now = SWITCHES.load(Ordering::Relaxed);
@@ -150,6 +187,10 @@ fn finish() -> ! {
     };
     check(corrupt == 0, "every word of both stacks survived every switch");
     check(switches >= SWITCHES_WANTED, "the switcher ran to completion");
+    check(
+        UNDELIVERED.load(Ordering::SeqCst) == 0,
+        "a plain write before a yield is there for the switch",
+    );
     check(a > 0, "task A ran");
     check(b > 0, "task B ran");
     // Round robin, so neither may starve: each should have had roughly half.
@@ -225,7 +266,6 @@ fn main() -> ! {
     // number is not a measurement of anything; see the region cell for why
     // this machine cannot supply one.
     start_tick(20_000);
-    let _ = pend_switch;
 
     hprintln!("starting the first task...");
     // SAFETY: both stacks are built, a scheduler is installed, and

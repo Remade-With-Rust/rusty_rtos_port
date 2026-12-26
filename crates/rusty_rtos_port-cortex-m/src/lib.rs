@@ -345,6 +345,9 @@ pub unsafe fn init_stack(top: *mut usize, entry: extern "C" fn(usize) -> !, arg:
         for i in 9..=16 {
             w(sp, i, 0); // R11..R4
         }
+        // The frame is in memory before the caller can publish it: a switch may
+        // come from a handler, with no yield in this task to order the two.
+        compiler_fence(Ordering::SeqCst);
         sp.wrapping_sub(FRAME.wrapping_mul(core::mem::size_of::<usize>()))
     }
 }
@@ -571,12 +574,14 @@ impl Port for CortexMPort {
     /// always meant to be one step.
     const COMMITS_SWITCH: bool = true;
 
+    #[inline]
     fn yield_now(&self) {
         // No counter here: `Kernel::port_yield` calls `count_yield` just
         // before this, and counting in both places doubles every yield.
         pend_switch();
     }
 
+    #[inline]
     fn yield_from_isr(&self, woken: Woken) {
         if woken == Woken::YES {
             self.yields.fetch_add(1, Ordering::Relaxed);
@@ -698,7 +703,15 @@ impl Port for CortexMPort {
 /// `portYIELD()`. PendSV is configured lowest-priority, so it runs when
 /// every other exception has finished — which is what makes a switch
 /// requested from an ISR happen on the way out of it.
+///
+/// A compiler barrier on both sides. The switch happens inside this call, so
+/// what the task wrote before it must be in memory for whoever runs next, and
+/// what it reads after it must be read again. A volatile write orders neither:
+/// without the fences a plain write before a yield was dropped because another
+/// one followed it (`firmware/mps2-an385-qemu-switch`).
+#[inline]
 pub fn pend_switch() {
+    compiler_fence(Ordering::SeqCst);
     write_reg(ICSR, PENDSVSET);
     // The barriers the ARM ARM asks for after a write that changes
     // exception state.
@@ -711,6 +724,7 @@ pub fn pend_switch() {
             core::arch::asm!("dsb", "isb", options(nomem, nostack, preserves_flags));
         }
     }
+    compiler_fence(Ordering::SeqCst);
 }
 
 /// Put PendSV and SysTick at the lowest exception priority, as the C port
@@ -925,6 +939,7 @@ pub fn suppress_ticks_and_sleep(_expected_idle_ticks: u64) -> u64 {
 
 /// What a `SysTick` handler should call: count the tick and, if the
 /// scheduler wants a switch, pend one.
+#[inline]
 pub fn tick(port: &CortexMPort, switch_required: bool) {
     port.note_tick();
     if switch_required {

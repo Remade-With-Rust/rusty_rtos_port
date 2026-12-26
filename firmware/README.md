@@ -33,7 +33,7 @@ whole kill test.
 
 | cell | claim |
 |---|---|
-| `mps2-an385-qemu-switch` | `PendSV` saves and restores a context correctly |
+| `mps2-an385-qemu-switch` | `PendSV` saves and restores a context correctly, and a task's plain write before a yield is there for the switch |
 | `mps2-an386-qemu-fpu` | the same with an FPU (Cortex-M4F): `s0`-`s31` are per task, and so is the frame size |
 | `mps2-an385-qemu-kernel` | the Kernel chooses, driven by a tick |
 | `mps2-an385-qemu-preempt` | a blocking call made in the window a `give` opens parks the right task — 200/200, window closed |
