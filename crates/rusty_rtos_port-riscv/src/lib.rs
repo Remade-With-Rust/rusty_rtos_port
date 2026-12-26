@@ -39,6 +39,8 @@
 //! Every use is fenced with `#[expect(unsafe_code)]` and a justification.
 //! See `UNSAFE.md`.
 
+#[cfg(target_arch = "riscv32")]
+use core::sync::atomic::compiler_fence;
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use rusty_rtos_core::isr::Woken;
@@ -121,6 +123,16 @@ impl Context {
     }
 }
 
+/// Zero, without saying so to the compiler.
+///
+/// The nine zero words of a fresh context are one more than LLVM will write as
+/// stores on this target, so it called `memset` for them: about 45 instructions,
+/// most of them deciding how to start. A value it cannot see is nine stores.
+#[inline(always)]
+fn opaque_zero() -> usize {
+    core::hint::black_box(0)
+}
+
 /// Build the saved context of a task that has never run.
 ///
 /// `stack_top` is one past the highest usable byte; it is rounded down to
@@ -145,7 +157,6 @@ pub unsafe fn new_task_context(
     // version that did this in `u32` and wrote through a truncated address
     // the first time a host test called it.
     let top = (stack_top as usize) & !0xf;
-    let mut context = Context::new();
     // A fresh task resumes through a TRAMPOLINE, not straight into the
     // wrapper, and the reason is the calling convention.
     //
@@ -159,12 +170,15 @@ pub unsafe fn new_task_context(
     //
     // So the entry point and its two arguments travel in `s0`-`s2`, and
     // three `mv` instructions put them where the ABI expects.
-    context.ra = (kairos_riscv_trampoline as *const ()) as usize;
-    context.sp = top;
-    context.s[0] = wrapper as *const () as usize;
-    context.s[1] = task_fn;
-    context.s[2] = param;
-    context
+    let entry = wrapper as *const () as usize;
+    let z = opaque_zero();
+    Context {
+        ra: (kairos_riscv_trampoline as *const ()) as usize,
+        sp: top,
+        s: [entry, task_fn, param, z, z, z, z, z, z, z, z, z],
+        mepc: z,
+        mstatus: z,
+    }
 }
 
 #[cfg(target_arch = "riscv32")]
@@ -187,31 +201,40 @@ extern "C" fn kairos_riscv_trampoline_trap() {}
 /// Swap the running task.
 ///
 /// Called from inside the switching trap. `current` is where the outgoing
-/// task's registers are written — `None` when it is being discarded — and
+/// task's registers are written — `None`, or null, when it is discarded — and
 /// `next` is the task to resume.
 ///
 /// # Safety
 ///
-/// Both pointers must be valid, and `next` must hold a context built by
+/// `current`, unless it is `None` or null, must be valid for writing a
+/// [`Context`]. `next` must be valid, and must hold a context built by
 /// [`new_task_context`] or written by a previous call to this.
 #[cfg(target_arch = "riscv32")]
 #[expect(unsafe_code, reason = "the context switch itself")]
 #[inline(always)]
-#[allow(
-    clippy::unwrap_or_default,
-    reason = "`Default` for raw pointers is Rust 1.88 and the MSRV is 1.85; `allow`, not `expect`, because only clippys that know the impl fire it"
-)]
 pub unsafe fn switch_context(current: Option<*mut Context>, next: *const Context) {
+    // Two entries, and the choice made here rather than in the asm: a caller
+    // nearly always knows what it has, and then nothing is tested anywhere. A
+    // pointer the compiler cannot see through costs it one branch.
+    //
     // SAFETY: the contract above. `kairos_riscv_switch` writes the outgoing
-    // registers through `a0` and loads the incoming ones from `a1`; it never
+    // registers through `a0` and loads the incoming ones from `a1`;
+    // `kairos_riscv_resume` is its second half and reads `a1` alone. Neither
     // touches memory outside those two structs.
     unsafe {
-        core::arch::asm!(
-            "call kairos_riscv_switch",
-            in("a0") current.unwrap_or(core::ptr::null_mut()),
-            in("a1") next,
-            clobber_abi("C"),
-        );
+        match current {
+            Some(current) if !current.is_null() => core::arch::asm!(
+                "call kairos_riscv_switch",
+                in("a0") current,
+                in("a1") next,
+                clobber_abi("C"),
+            ),
+            _ => core::arch::asm!(
+                "call kairos_riscv_resume",
+                in("a1") next,
+                clobber_abi("C"),
+            ),
+        }
     }
 }
 
@@ -230,7 +253,7 @@ pub unsafe fn switch_context(_current: Option<*mut Context>, _next: *const Conte
 /// # Why this is a second function and not a flag on the first
 ///
 /// [`switch_context`] resumes a task by RETURNING to its `ra`. That is
-/// exactly right at a call site, and it is what makes a cooperative yield 30
+/// exactly right at a call site, and it is what makes a cooperative yield 29
 /// instructions against FreeRTOS's 83.
 ///
 /// It is wrong inside a trap. A trap is left with `mret`, which restores
@@ -311,17 +334,17 @@ pub unsafe fn new_task_context_preemptive(
     param: usize,
     stack_top: *mut u8,
 ) -> Context {
-    let mut context = Context::new();
-    context.ra = (kairos_riscv_trampoline_trap as *const ()) as usize;
-    context.sp = (stack_top as usize) & !0xf;
+    let z = opaque_zero();
     // The arguments travel in `s1`/`s2` for the same reason as the
     // cooperative path: a switch restores only the callee-saved set, and a
     // `extern "C"` function reads its arguments from the caller-saved one.
-    context.s[1] = task_fn;
-    context.s[2] = param;
-    context.mepc = (wrapper as *const ()) as usize;
-    context.mstatus = FRESH_MSTATUS;
-    context
+    Context {
+        ra: (kairos_riscv_trampoline_trap as *const ()) as usize,
+        sp: (stack_top as usize) & !0xf,
+        s: [z, task_fn, param, z, z, z, z, z, z, z, z, z],
+        mepc: (wrapper as *const ()) as usize,
+        mstatus: FRESH_MSTATUS,
+    }
 }
 
 /// The switch itself.
@@ -334,13 +357,12 @@ mod asm {
         ".global kairos_riscv_switch",
         ".type kairos_riscv_switch, @function",
         "kairos_riscv_switch:",
-        // a0 = *mut Context for the outgoing task, or null.
+        // a0 = *mut Context for the outgoing task.
         // a1 = *const Context for the incoming task.
         //
         // Fourteen words, in the order `Context` declares them: ra, sp,
         // then s0-s11. `#[repr(C)]` is what makes that order a contract
         // rather than a coincidence.
-        "  beqz  a0, 2f",
         "  sw    ra, 0(a0)",
         "  sw    sp, 4(a0)",
         "  sw    s0, 8(a0)",
@@ -355,7 +377,11 @@ mod asm {
         "  sw    s9, 44(a0)",
         "  sw    s10, 48(a0)",
         "  sw    s11, 52(a0)",
-        "2:",
+        // Falls through: a second entry, for an outgoing task that is being
+        // discarded and has nowhere to be saved.
+        ".global kairos_riscv_resume",
+        ".type kairos_riscv_resume, @function",
+        "kairos_riscv_resume:",
         "  lw    ra, 0(a1)",
         "  lw    sp, 4(a1)",
         "  lw    s0, 8(a1)",
@@ -371,6 +397,7 @@ mod asm {
         "  lw    s10, 48(a1)",
         "  lw    s11, 52(a1)",
         "  ret",
+        ".size kairos_riscv_resume, . - kairos_riscv_resume",
         ".size kairos_riscv_switch, . - kairos_riscv_switch",
         // A fresh task lands here rather than in its entry point, because
         // the switch restores callee-saved registers and the C ABI passes
@@ -391,6 +418,12 @@ mod asm {
         // a trap runs with interrupts masked for ever -- which is exactly
         // the defect `riscv32-qemu-preempt` witnessed.
         //
+        // Each CSR is swapped for the incoming value in one `csrrw`, where a
+        // read and then a write is two instructions. That puts the outgoing
+        // value in memory AFTER the incoming one is read, so a task switched to
+        // itself has to leave first: it would otherwise resume at whatever its
+        // `Context` held from last time. There is nothing to do for it anyway.
+        //
         // `t0` is scratch. It is caller-saved, so `riscv-rt`'s trap epilogue
         // reloads it from the INCOMING task's frame on the way out; clobbering
         // it after `sp` has moved is therefore safe.
@@ -399,6 +432,7 @@ mod asm {
         ".global kairos_riscv_switch_trap",
         ".type kairos_riscv_switch_trap, @function",
         "kairos_riscv_switch_trap:",
+        "  beq   a0, a1, 1f",
         "  sw    ra, 0(a0)",
         "  sw    sp, 4(a0)",
         "  sw    s0, 8(a0)",
@@ -413,10 +447,6 @@ mod asm {
         "  sw    s9, 44(a0)",
         "  sw    s10, 48(a0)",
         "  sw    s11, 52(a0)",
-        "  csrr  t0, mepc",
-        "  sw    t0, 56(a0)",
-        "  csrr  t0, mstatus",
-        "  sw    t0, 60(a0)",
         "  lw    ra, 0(a1)",
         "  lw    sp, 4(a1)",
         "  lw    s0, 8(a1)",
@@ -432,9 +462,12 @@ mod asm {
         "  lw    s10, 48(a1)",
         "  lw    s11, 52(a1)",
         "  lw    t0, 56(a1)",
-        "  csrw  mepc, t0",
+        "  csrrw t0, mepc, t0",
+        "  sw    t0, 56(a0)",
         "  lw    t0, 60(a1)",
-        "  csrw  mstatus, t0",
+        "  csrrw t0, mstatus, t0",
+        "  sw    t0, 60(a0)",
+        "1:",
         "  ret",
         ".size kairos_riscv_switch_trap, . - kairos_riscv_switch_trap",
         // A task that has never run cannot `ret` into `_start_trap_rust`:
@@ -534,17 +567,20 @@ impl RiscvPort {
 
     /// Ticks delivered so far.
     #[must_use]
+    #[inline]
     pub fn tick_count(&self) -> u64 {
         u64::from(self.ticks.load(Ordering::Relaxed))
     }
 
     /// Count one tick. A firmware calls this from its timer trap.
+    #[inline]
     pub fn note_tick(&self) {
         self.ticks.fetch_add(1, Ordering::Relaxed);
     }
 
     /// `portYIELD()` calls counted.
     #[must_use]
+    #[inline]
     pub fn yield_count(&self) -> u64 {
         u64::from(self.yields.load(Ordering::Relaxed))
     }
@@ -558,27 +594,54 @@ impl RiscvPort {
 /// round trip cost an extraction: `csrrci` leaves the bit in position 3, so
 /// `old & 8 != 0` followed by `u32::from` compiled to `slli 0x1c` + `srli 0x1f`.
 /// Masking in place is one `andi 8`.
+///
+/// None of this, [`unmask_interrupts`] and [`restore_interrupts`] says `nomem`, and that is load
+/// bearing. The CSR write touches no memory, but it decides who else may, so
+/// the compiler must not carry an access across it. With `nomem` it did: a
+/// plain word read inside a section in a loop was read once, before the loop
+/// (`firmware/riscv32-qemu-critical`, witnessed on both pairs).
 #[cfg(target_arch = "riscv32")]
 #[inline(always)]
 fn mask_interrupts() -> u32 {
     let old: usize;
     // SAFETY: clears the global interrupt-enable bit and reports its old
-    // value in one instruction; touches no memory.
+    // value in one instruction; cannot fault at machine level.
     #[expect(unsafe_code, reason = "the critical section is an mstatus write")]
     unsafe {
-        core::arch::asm!("csrrci {0}, mstatus, 8", out(reg) old, options(nomem, nostack));
+        core::arch::asm!("csrrci {0}, mstatus, 8", out(reg) old, options(nostack));
     }
     (old & 8) as u32
 }
 
-/// Set `mstatus.MIE`.
+/// Set `mstatus.MIE`. A compiler barrier, as [`mask_interrupts`] is and for the
+/// same reason.
 #[cfg(target_arch = "riscv32")]
 #[inline(always)]
 fn unmask_interrupts() {
-    // SAFETY: sets the global interrupt-enable bit; touches no memory.
+    // SAFETY: sets the global interrupt-enable bit; cannot fault at machine
+    // level.
     #[expect(unsafe_code, reason = "the critical section is an mstatus write")]
     unsafe {
-        core::arch::asm!("csrsi mstatus, 8", options(nomem, nostack));
+        core::arch::asm!("csrsi mstatus, 8", options(nostack));
+    }
+}
+
+/// Put `mstatus.MIE` back to what [`mask_interrupts`] answered: set it for `8`,
+/// leave it for `0`. A compiler barrier, as that is and for the same reason.
+///
+/// The old bit is the operand of the write, not the condition of one: `csrs`
+/// with a zero source sets nothing. That is one instruction for both answers
+/// where testing it cost a branch and then the write.
+///
+/// `was` must be `0` or `8`; any other bit would be set in `mstatus` as well.
+#[cfg(target_arch = "riscv32")]
+#[inline(always)]
+fn restore_interrupts(was: u32) {
+    // SAFETY: sets the global interrupt-enable bit or nothing, by the contract
+    // above; cannot fault at machine level.
+    #[expect(unsafe_code, reason = "the critical section is an mstatus write")]
+    unsafe {
+        core::arch::asm!("csrs mstatus, {0}", in(reg) was, options(nostack));
     }
 }
 
@@ -592,16 +655,49 @@ fn mask_interrupts() -> u32 {
 #[inline(always)]
 fn unmask_interrupts() {}
 
+#[cfg(not(target_arch = "riscv32"))]
+#[inline(always)]
+fn restore_interrupts(_was: u32) {}
+
+/// Whether `mstatus.MIE` is clear: in a trap, or in a masked section.
+#[cfg(target_arch = "riscv32")]
+#[inline(always)]
+fn interrupts_masked(_nesting: &AtomicU32) -> bool {
+    let status: usize;
+    // SAFETY: reads a CSR; touches no memory and cannot fault at machine
+    // level.
+    #[expect(unsafe_code, reason = "reading mstatus")]
+    unsafe {
+        core::arch::asm!("csrr {0}, mstatus", out(reg) status, options(nomem, nostack));
+    }
+    status & 8 == 0
+}
+
+/// Off RISC-V the count is the only mask there is.
+#[cfg(not(target_arch = "riscv32"))]
+#[inline(always)]
+fn interrupts_masked(nesting: &AtomicU32) -> bool {
+    nesting.load(Ordering::Relaxed) != 0
+}
+
 /// Raise the machine software interrupt.
+///
+/// A compiler barrier on both sides. The switch happens inside this call, so
+/// what the task wrote before it must be in memory for whoever runs next, and
+/// what it reads after it must be read again. A volatile write orders neither:
+/// without the fences a plain write before a request was dropped because
+/// another one followed it (`firmware/riscv32-qemu-preempt`).
 #[cfg(target_arch = "riscv32")]
 #[expect(unsafe_code, reason = "raising an interrupt is a device write")]
 #[inline]
 pub fn raise_switch() {
+    compiler_fence(Ordering::SeqCst);
     // SAFETY: `CLINT_MSIP` is the CLINT's software-interrupt register for
     // hart 0 on this machine; writing 1 raises it and nothing else.
     unsafe {
         (CLINT_MSIP as *mut u32).write_volatile(1);
     }
+    compiler_fence(Ordering::SeqCst);
 }
 
 /// Clear the machine software interrupt. The handler must do this first.
@@ -686,13 +782,18 @@ impl Port for RiscvPort {
     /// line it is an `amoadd` per site; unpriced there.
     #[cfg_attr(not(feature = "small"), inline)]
     fn exit_critical(&self) {
-        let n = self.nesting.load(Ordering::Relaxed).saturating_sub(1);
-        self.nesting.store(n, Ordering::Relaxed);
-        if n == 0 {
+        // One compare of the count as loaded, not a saturating decrement and
+        // then a test of the result: two instructions fewer on both arms. A
+        // stray exit still leaves the count at zero, on the outermost arm, as
+        // the saturating form did.
+        let n = self.nesting.load(Ordering::Relaxed);
+        if n > 1 {
+            self.nesting.store(n.wrapping_sub(1), Ordering::Relaxed);
+        } else {
+            self.nesting.store(0, Ordering::Relaxed);
             self.exits.fetch_add(1, Ordering::Relaxed);
-            if self.was_enabled.load(Ordering::Relaxed) != 0 {
-                unmask_interrupts();
-            }
+            // Only ever written by `enter_critical`, from `mask_interrupts`.
+            restore_interrupts(self.was_enabled.load(Ordering::Relaxed));
         }
     }
 
@@ -703,6 +804,9 @@ impl Port for RiscvPort {
 
     #[inline]
     fn clear_interrupt_mask_from_isr(&self, saved: u32) {
+        // Tested, where `exit_critical` writes unconditionally: this half runs
+        // in handlers, where the mask was already set and the test is all it
+        // costs (one instruction less than the write; one more when it was not).
         if saved != 0 {
             unmask_interrupts();
         }
@@ -716,7 +820,11 @@ impl Port for RiscvPort {
         // `true` -- and it is safe in the direction that matters, because a
         // task taking the from-ISR half of an API is sound where the
         // reverse would not be.
-        self.nesting.load(Ordering::Relaxed) != 0
+        //
+        // So the question is `mstatus.MIE`, not the nesting count: a trap
+        // enters with the count at zero, and a handler that read `false` here
+        // was sent down the task half, or refused the ISR one.
+        interrupts_masked(&self.nesting)
     }
 
     #[inline]

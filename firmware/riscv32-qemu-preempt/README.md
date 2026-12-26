@@ -4,9 +4,11 @@
 PREEMPT switches=201 want=200
 PREEMPT work_a=224541 work_b=224515
 PREEMPT faults=0
+PREEMPT undelivered=0 of 20
 
       ok    BOTH tasks ran -- neither yields, so a switch DID happen
       ok    every witness survived every preemptive switch
+      ok    a plain write before a request is there for the switch
       ok    preemption CONTINUED -- the timer kept arriving after the first switch
 
 RESULT: PASS -- 201 preemptive switches between two tasks that
@@ -19,6 +21,10 @@ cargo run --release        # needs qemu-system-riscv32 on PATH
 
 Two tasks that never yield, sharing the hart almost exactly evenly, with every
 callee-saved register and every stack witness intact across 201 switches.
+
+Before the tasks start, `main` makes twenty requests of its own, each between two
+plain writes to one word. Without the compiler fences in `raise_switch` the
+second write makes the first dead, and the interrupt finds none of the twenty.
 
 ## What it found, before it passed
 

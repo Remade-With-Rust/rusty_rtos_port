@@ -40,7 +40,7 @@ trait from [`rusty_rtos_core`](https://crates.io/crates/rusty_rtos_core).
 
 ```toml
 [dependencies]
-rusty_rtos_port-cortex-m = "0.2"
+rusty_rtos_port-cortex-m = "0.3"
 ```
 
 ## Performance
@@ -48,10 +48,11 @@ rusty_rtos_port-cortex-m = "0.2"
 | Cortex-M3 `PendSV` | instructions |
 |---|---:|
 | FreeRTOS `xPortPendSVHandler` | 19 |
-| Kairos `PendSV` | **19** |
+| Kairos `PendSV` | **21** |
 
-Exact parity: both kernels reach the switch the same way, so the shapes match
-and so do the counts.
+Both kernels reach the switch the same way, so the shapes match. The two extra
+load the scheduler's address and check it: `set_scheduler` installs it at run
+time, where the C calls `vTaskSwitchContext` by name.
 
 ```sh
 bench/switch-cost/run.sh     # from the Kairos umbrella

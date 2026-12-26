@@ -112,3 +112,16 @@ jobs:
           targets: ${{ matrix.target }}
       - run: cargo check -p rusty_rtos_port-core --no-default-features --target ${{ matrix.target }}
       - run: cargo check -p rusty_rtos_port-core --no-default-features --features alloc --target ${{ matrix.target }}
+      # The ports themselves. Their code is gated on the architecture, so the
+      # host jobs compile none of it.
+      - if: startsWith(matrix.target, 'thumb')
+        run: |
+          cargo check -p rusty_rtos_port-cortex-m --target ${{ matrix.target }}
+          cargo check -p rusty_rtos_port-cortex-m --features small --target ${{ matrix.target }}
+      - if: startsWith(matrix.target, 'riscv32')
+        run: |
+          cargo check -p rusty_rtos_port-riscv --target ${{ matrix.target }}
+          cargo check -p rusty_rtos_port-riscv --features small --target ${{ matrix.target }}
+      # A default-feature build leaves the radio adapter out altogether.
+      - if: matrix.target == 'riscv32imac-unknown-none-elf'
+        run: cargo check -p rusty_rtos_port-esp-radio --features riscv,esp32c6,ipc-implementations --target ${{ matrix.target }}

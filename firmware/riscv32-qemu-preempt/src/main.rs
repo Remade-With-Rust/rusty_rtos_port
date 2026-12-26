@@ -92,6 +92,45 @@ static FAULTS: AtomicU32 = AtomicU32::new(0);
 /// Set when the run is over, so the tasks stop and `main` is resumed.
 static DONE: AtomicU32 = AtomicU32::new(0);
 
+/// A plain word left for the switching interrupt: no atomic, no volatile,
+/// which is what the kernel's own data and a first context are.
+struct Plain(core::cell::UnsafeCell<u32>);
+// SAFETY: one hart, and the request decides who has it.
+unsafe impl Sync for Plain {}
+static MAIL: Plain = Plain(core::cell::UnsafeCell::new(0));
+/// Set while `main` checks the request itself, before there is a task.
+static MAILING: AtomicU32 = AtomicU32::new(0);
+/// What the switching interrupt last found in `MAIL`.
+static DELIVERED: AtomicU32 = AtomicU32::new(0);
+/// Requests that took effect before the write in front of them.
+static UNDELIVERED: AtomicU32 = AtomicU32::new(0);
+
+/// Write a plain word, ask for a switch, write it again. The interrupt is
+/// taken inside the request, so the first write has to be there for it:
+/// without a compiler barrier in `raise_switch` the second makes the first
+/// dead, and it is never made.
+#[inline(never)]
+fn writes_reach_the_switch(mail: *mut u32) {
+    MAILING.store(1, Ordering::Relaxed);
+    for round in 1..=20 {
+        // SAFETY: `MAIL`, which only the interrupt inside the request reads.
+        #[expect(unsafe_code, reason = "a plain write is what is being checked")]
+        unsafe {
+            mail.write(round);
+        }
+        raise_switch();
+        // SAFETY: as above.
+        #[expect(unsafe_code, reason = "a plain write is what is being checked")]
+        unsafe {
+            mail.write(0);
+        }
+        if DELIVERED.load(Ordering::Relaxed) != round {
+            UNDELIVERED.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    MAILING.store(0, Ordering::Relaxed);
+}
+
 /// The verdict, callable from `main` OR from a task that got stuck -- which
 /// is the whole point, because once a task is running `main` cannot be
 /// reached except through the handler this cell is testing.
@@ -100,6 +139,8 @@ fn report(a: u32, b: u32, switched: u32, faults: u32) -> ! {
     hprintln!("PREEMPT switches={} want={}", switched, SWITCHES);
     hprintln!("PREEMPT work_a={} work_b={}", a, b);
     hprintln!("PREEMPT faults={}", faults);
+    let undelivered = UNDELIVERED.load(Ordering::Relaxed);
+    hprintln!("PREEMPT undelivered={} of 20", undelivered);
     hprintln!();
 
     let mut failed = 0u32;
@@ -117,6 +158,10 @@ fn report(a: u32, b: u32, switched: u32, faults: u32) -> ! {
     );
     check(faults == 0, "every witness survived every preemptive switch");
     check(
+        undelivered == 0,
+        "a plain write before a request is there for the switch",
+    );
+    check(
         switched >= SWITCHES,
         "preemption CONTINUED -- the timer kept arriving after the first switch",
     );
@@ -126,6 +171,11 @@ fn report(a: u32, b: u32, switched: u32, faults: u32) -> ! {
         hprintln!("RESULT: PASS -- {} preemptive switches between two tasks that", switched);
         hprintln!("        never yield, {} and {} laps of work, zero faults.", a, b);
         debug::exit(debug::EXIT_SUCCESS);
+    } else if switched >= SWITCHES {
+        // Preemption is not what failed, so its diagnosis below would mislead.
+        hprintln!();
+        hprintln!("RESULT: FAIL -- {} check(s) failed", failed);
+        debug::exit(debug::EXIT_FAILURE);
     } else {
         hprintln!();
         hprintln!("RESULT: FAIL -- the port cannot yet preempt, and here is exactly why.");
@@ -187,6 +237,14 @@ extern "C" fn machine_timer() {
 #[unsafe(export_name = "MachineSoft")]
 extern "C" fn machine_soft() {
     clear_switch_request();
+
+    if MAILING.load(Ordering::Relaxed) != 0 {
+        // SAFETY: an interrupt on the one hart; `main` is inside the request.
+        #[expect(unsafe_code, reason = "reading what `main` left")]
+        let mail = unsafe { MAIL.0.get().read() };
+        DELIVERED.store(mail, Ordering::Relaxed);
+        return;
+    }
 
     let from = CURRENT.load(Ordering::Relaxed);
     // Round-robin between the two tasks; `main` is only ever switched OUT
@@ -292,6 +350,15 @@ fn main() -> ! {
         base.add(1)
             .write(new_task_context_preemptive(body, 0, 1, top_b));
     }
+
+    // The request on its own first: only the software interrupt, no timer.
+    // SAFETY: the handler is this cell's, and nothing else is armed.
+    #[expect(unsafe_code, reason = "arming the machine's own interrupts")]
+    unsafe {
+        riscv::register::mie::set_msoft();
+        riscv::register::mstatus::set_mie();
+    }
+    writes_reach_the_switch(MAIL.0.get());
 
     rearm();
     // SAFETY: enabling the two interrupts this cell handles, then the global

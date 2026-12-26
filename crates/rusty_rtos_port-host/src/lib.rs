@@ -48,8 +48,10 @@
 //! It is safe here because of the ORDER in [`Ticker::interrupt`]: the tick
 //! thread takes the critical-section lock **first**, and every kernel call
 //! and every heap call is inside that lock. A thread that is not holding it
-//! is not inside the kernel and not inside our heap, so there is no lock
-//! for it to be holding when it freezes.
+//! is not inside the kernel and not inside our heap. The one lock of ours it
+//! can hold when it freezes is its own run permit's, on its way out of the
+//! wait for it, and nobody waits for that one: a grant to a frozen thread
+//! thaws it, and a new occupant of its slot gets a new permit.
 //!
 //! What that argument does NOT cover is a lock we do not own: the C
 //! runtime's allocator, or `stdout`. A task that calls `printf` or the
@@ -65,7 +67,7 @@
 //! kind: freezing and thawing an OS thread. See `UNSAFE.md`.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Duration;
 
 use rusty_rtos_core::isr::Woken;
@@ -83,6 +85,21 @@ pub const MAX_TASKS: usize = 128;
 
 // ------------------------------------------------------ the run permit --
 
+/// One thread's permission to run, and where it waits for it.
+///
+/// The thread holds `granted` from the moment it wakes until it has taken the
+/// permit, and it is not in a critical section then: the tick can freeze it
+/// with the lock held. If its task is deleted before it is thawed, the lock is
+/// never released, so nothing but this thread and whoever grants to it may
+/// need it. That is why a slot's next occupant gets a new one.
+#[derive(Debug, Default)]
+struct Permit {
+    /// Set when the thread may run. The thread itself waits for it.
+    granted: Mutex<bool>,
+    /// Signalled when `granted` becomes true.
+    wake: Condvar,
+}
+
 /// One task's slot: its permit, and how it is currently stopped.
 ///
 /// A task runs only when it holds the single run permit. It can be stopped
@@ -92,10 +109,11 @@ pub const MAX_TASKS: usize = 128;
 /// either. Getting this wrong is a hang, not an error.
 #[derive(Debug)]
 struct Slot {
-    /// Set when this task may run. The task's own thread waits for it.
-    granted: Mutex<bool>,
-    /// Signalled when `granted` becomes true.
-    wake: Condvar,
+    /// The run permit of the thread that has this slot now.
+    ///
+    /// Each occupant gets its own, because the last one's may be LOCKED for
+    /// ever: see [`Permit`].
+    permit: Mutex<Arc<Permit>>,
     /// The OS thread, once it exists, in whatever form the platform needs
     /// to freeze it. Zero means "no thread yet".
     os_thread: AtomicU64,
@@ -108,24 +126,31 @@ struct Slot {
     /// forever and the kernel hands the freed index straight back -- and a
     /// deleted task's thread is parked inside the C function it was
     /// running, from which it will never return. So the slot takes a NEW
-    /// thread and this counter is how the old one knows it is no longer
-    /// the occupant: it wakes with the others, sees a generation that is
-    /// not its own, and parks again forever.
+    /// thread, and this counter is how the old one knows it is no longer the
+    /// occupant: if it wakes at all it sees a generation that is not its own,
+    /// and waits again, for ever.
     ///
-    /// Without it the orphan competes for the run permit with the task
-    /// that replaced it, and both run.
+    /// Without it an orphan that had been granted the CPU and had not yet
+    /// taken it would run beside the task that replaced it.
     generation: AtomicU64,
 }
 
 impl Slot {
-    const fn new() -> Self {
+    fn new() -> Self {
         Self {
-            granted: Mutex::new(false),
-            wake: Condvar::new(),
+            permit: Mutex::new(Arc::default()),
             os_thread: AtomicU64::new(0),
             frozen: AtomicBool::new(false),
             generation: AtomicU64::new(0),
         }
+    }
+
+    /// The current occupant's permit.
+    ///
+    /// Only for a caller the tick cannot freeze: one in a critical section, or
+    /// the tick itself. Frozen in here, a thread would hold the tick up too.
+    fn permit(&self) -> Option<Arc<Permit>> {
+        self.permit.lock().ok().map(|p| Arc::clone(&p))
     }
 }
 
@@ -246,10 +271,19 @@ mod backend {
     //! stands, which is what makes preemption possible at all.
 
     use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::System::Diagnostics::Debug::{CONTEXT, GetThreadContext};
     use windows_sys::Win32::System::Threading::{ResumeThread, SuspendThread};
 
     /// Is preemption available on this platform?
     pub const PREEMPTIVE: bool = true;
+
+    /// `CONTEXT_INTEGER`: which registers to read. Any would do.
+    #[cfg(target_arch = "x86_64")]
+    use windows_sys::Win32::System::Diagnostics::Debug::CONTEXT_INTEGER_AMD64 as CONTEXT_INTEGER;
+    #[cfg(target_arch = "aarch64")]
+    use windows_sys::Win32::System::Diagnostics::Debug::CONTEXT_INTEGER_ARM64 as CONTEXT_INTEGER;
+    #[cfg(target_arch = "x86")]
+    use windows_sys::Win32::System::Diagnostics::Debug::CONTEXT_INTEGER_X86 as CONTEXT_INTEGER;
 
     /// The OS handle a `JoinHandle` owns.
     ///
@@ -262,16 +296,39 @@ mod backend {
         join.as_raw_handle() as u64
     }
 
+    /// A thread's registers, at the 16-byte alignment the call insists on and
+    /// `windows-sys` does not give the type.
+    #[repr(C, align(16))]
+    struct Registers(CONTEXT);
+
     /// Freeze the thread. `false` if it could not be.
+    ///
+    /// It has stopped by the time this answers. `SuspendThread` only asks: on a
+    /// second core the thread can run on for a while after it returns, with
+    /// the CPU already granted to somebody else. Reading the thread's registers
+    /// waits for the suspension to take effect, which is why FreeRTOS's Win32
+    /// port reads them and throws them away too.
     #[expect(unsafe_code, reason = "suspending a thread is a syscall")]
     pub fn freeze(handle: u64) -> bool {
         if handle == 0 {
             return false;
         }
-        // SAFETY: `handle` came from `current_thread` above and is a real
+        // SAFETY: `handle` came from `thread_handle_of` above and is a real
         // thread handle this process owns.
-        let previous = unsafe { SuspendThread(handle as HANDLE) };
-        previous != u32::MAX
+        if unsafe { SuspendThread(handle as HANDLE) } == u32::MAX {
+            return false;
+        }
+        // SAFETY: `CONTEXT` is integers and arrays of them; all zeroes is a
+        // value of it.
+        let mut registers: Registers = unsafe { core::mem::zeroed() };
+        registers.0.ContextFlags = CONTEXT_INTEGER;
+        // SAFETY: the handle as above, and an aligned `CONTEXT` of our own.
+        if unsafe { GetThreadContext(handle as HANDLE, &raw mut registers.0) } == 0 {
+            // It cannot be shown to have stopped, so it was not frozen.
+            thaw(handle);
+            return false;
+        }
+        true
     }
 
     /// Thaw the thread. `false` if it could not be.
@@ -756,27 +813,26 @@ fn grant(index: usize) {
         backend::thaw(slot.os_thread.load(Ordering::SeqCst));
         return;
     }
-    let Ok(mut granted) = slot.granted.lock() else {
+    let Some(permit) = slot.permit() else {
+        return;
+    };
+    let Ok(mut granted) = permit.granted.lock() else {
         return;
     };
     *granted = true;
-    // `notify_all`, not `notify_one`: an orphaned thread from an earlier
-    // occupant of this slot may be waiting on the same condvar, and
-    // waking only one of them could wake the wrong one. Each checks its
-    // own generation and the loser goes back to sleep for good.
-    slot.wake.notify_all();
+    permit.wake.notify_all();
 }
 
 /// Wait until this task has the run permit, or forever if this thread is
 /// no longer the slot's occupant.
-fn await_permit(index: usize, generation: u64) {
+fn await_permit(index: usize, generation: u64, permit: &Permit) {
     let Some(slot) = slots().get(index) else {
         return;
     };
-    let Ok(granted) = slot.granted.lock() else {
+    let Ok(granted) = permit.granted.lock() else {
         return;
     };
-    take_permit(slot, generation, granted);
+    take_permit(slot, generation, permit, granted);
 }
 
 /// The waiting half, given a guard the caller already holds.
@@ -784,12 +840,17 @@ fn await_permit(index: usize, generation: u64) {
 /// `pend_switch` must take this lock BEFORE it lets anything else run, so
 /// the wait cannot be a self-contained function -- it has to be handed the
 /// guard.
-fn take_permit(slot: &Slot, generation: u64, mut granted: std::sync::MutexGuard<'_, bool>) {
+fn take_permit(
+    slot: &Slot,
+    generation: u64,
+    permit: &Permit,
+    mut granted: std::sync::MutexGuard<'_, bool>,
+) {
     loop {
         if slot.generation.load(Ordering::SeqCst) != generation {
             // A later task has this slot. This thread belongs to a task
             // that no longer exists and must never run again.
-            let Ok(next) = slot.wake.wait(granted) else {
+            let Ok(next) = permit.wake.wait(granted) else {
                 return;
             };
             granted = next;
@@ -799,7 +860,7 @@ fn take_permit(slot: &Slot, generation: u64, mut granted: std::sync::MutexGuard<
             *granted = false;
             return;
         }
-        let Ok(next) = slot.wake.wait(granted) else {
+        let Ok(next) = permit.wake.wait(granted) else {
             return;
         };
         granted = next;
@@ -862,7 +923,11 @@ fn switch_now(who: u64) {
     };
     // Our own permit lock, taken BEFORE anything else can run, so a grant
     // aimed at us cannot land between the handover and the wait.
-    let Ok(granted) = slot.granted.lock() else {
+    let Some(permit) = slot.permit() else {
+        CRITICAL.exit(who);
+        return;
+    };
+    let Ok(granted) = permit.granted.lock() else {
         CRITICAL.exit(who);
         return;
     };
@@ -873,7 +938,7 @@ fn switch_now(who: u64) {
     // up at the same depth on the way back. See `release_all`.
     let depth = CRITICAL.release_all(who);
 
-    take_permit(slot, generation, granted);
+    take_permit(slot, generation, &permit, granted);
 
     CRITICAL.reacquire(who, depth);
     // ...and undo the level this function took on the way in.
@@ -897,13 +962,20 @@ pub fn init_task(index: usize, entry: extern "C" fn(usize) -> !) {
         .generation
         .fetch_add(1, Ordering::SeqCst)
         .wrapping_add(1);
+    let permit = Arc::new(Permit::default());
+    // The tick must not freeze this thread between here and the end of the
+    // hand-over: it would hold the slot's lock, which `grant` needs.
+    let who = me();
+    CRITICAL.enter(who);
+    let last = slot
+        .permit
+        .lock()
+        .map(|mut p| core::mem::replace(&mut *p, Arc::clone(&permit)));
     if generation > 1 {
         ORPHANS.fetch_add(1, Ordering::Relaxed);
-        // Wake the outgoing occupant so it can see its generation has
-        // passed and settle; and give its handle back.
-        //
-        // And clear the two flags that describe the OLD thread, which a new
-        // occupant must not inherit. The tick can freeze a thread in the gap
+        // Give the outgoing occupant's handle back, and drop the two flags
+        // that describe the OLD thread, which a new occupant must not
+        // inherit. The tick can freeze a thread in the gap
         // between its grant and its waking to take it; if that task is then
         // deleted, the slot still says both "granted" and "frozen":
         //
@@ -919,23 +991,27 @@ pub fn init_task(index: usize, entry: extern "C" fn(usize) -> !) {
         // Clearing one alone produced the other's failure; both were
         // measured, with `death.c` deleting a SUICID task the tick had just
         // interrupted. The counter says how often a reuse found either.
-        if let Ok(mut granted) = slot.granted.lock() {
-            let stale_grant = core::mem::replace(&mut *granted, false);
-            let stale_freeze = slot.frozen.swap(false, Ordering::SeqCst);
-            if stale_grant || stale_freeze {
-                STALE_GRANTS.fetch_add(1, Ordering::Relaxed);
-            }
-            drop(granted);
-            slot.wake.notify_all();
+        //
+        // The grant went with the old permit. It is only LOOKED at, and never
+        // waited for: a thread frozen on its way out of `take_permit` holds
+        // it for good, and that is a grant it had not finished taking.
+        let stale_grant = last.is_ok_and(|old| match old.granted.try_lock() {
+            Ok(granted) => *granted,
+            Err(_) => true,
+        });
+        let stale_freeze = slot.frozen.swap(false, Ordering::SeqCst);
+        if stale_grant || stale_freeze {
+            STALE_GRANTS.fetch_add(1, Ordering::Relaxed);
         }
         backend::release(slot.os_thread.swap(0, Ordering::SeqCst));
     }
+    CRITICAL.exit(who);
     let spawned = std::thread::Builder::new()
         .name(format!("kairos-task-{index}.{generation}"))
         .stack_size(STACK_BYTES)
         .spawn(move || {
             MY_INDEX.set(Some(index));
-            await_permit(index, generation);
+            await_permit(index, generation, &permit);
             entry(index);
         });
 
@@ -1354,7 +1430,8 @@ impl Port for HostPort {
     const COMMITS_SWITCH: bool = true;
 
     fn yield_now(&self) {
-        self.yields.fetch_add(1, Ordering::Relaxed);
+        // No counter here: `Kernel::port_yield` calls `count_yield` just
+        // before this, and counting in both places doubles every yield.
         pend_switch();
     }
 
@@ -1429,8 +1506,76 @@ impl Port for HostPort {
 mod tests {
     use super::*;
 
+    /// The critical lock is one static, and a test that asserts it is free must
+    /// not meet another that has it.
+    fn alone() -> std::sync::MutexGuard<'static, ()> {
+        static ONE: Mutex<()> = Mutex::new(());
+        ONE.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// A thread is on its way out of `take_permit`, its permit locked, when the
+    /// tick freezes it; its task is then deleted. Nobody will ever thaw it, so
+    /// the slot's next occupant must not need that lock.
+    #[test]
+    fn a_slot_is_reused_though_its_last_thread_froze_holding_its_permit() {
+        use std::sync::mpsc::channel;
+        const SLOT: usize = MAX_TASKS - 1;
+        static RAN: AtomicU32 = AtomicU32::new(0);
+        extern "C" fn body(_index: usize) -> ! {
+            RAN.fetch_add(1, Ordering::SeqCst);
+            loop {
+                std::thread::park();
+            }
+        }
+        if cfg!(miri) {
+            // The task threads outlive the test, which Miri refuses.
+            return;
+        }
+        let _alone = alone();
+        init_task(SLOT, body);
+
+        // Stands in for the frozen thread: it takes the lock and stays.
+        let (locked, is_locked) = channel();
+        let (let_go, may_let_go) = channel::<()>();
+        let frozen = std::thread::spawn(move || {
+            let permit = slots().get(SLOT).and_then(Slot::permit).expect("a slot");
+            let mut granted = permit.granted.lock().expect("the permit");
+            *granted = true;
+            locked.send(()).expect("the test is listening");
+            let _ = may_let_go.recv();
+        });
+        is_locked.recv().expect("the permit is locked");
+
+        let (reused, was_reused) = channel();
+        let creator = std::thread::spawn(move || {
+            init_task(SLOT, body);
+            let _ = reused.send(());
+        });
+        let answered = was_reused.recv_timeout(Duration::from_secs(5)).is_ok();
+        if answered {
+            grant(SLOT);
+        }
+        drop(let_go);
+        frozen.join().expect("the stand-in ends");
+        creator.join().expect("the creator ends");
+        assert!(answered, "init_task waited for a thread nobody will thaw");
+
+        let start = std::time::Instant::now();
+        while RAN.load(Ordering::SeqCst) == 0 && start.elapsed() < Duration::from_secs(5) {
+            std::thread::yield_now();
+        }
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(
+            RAN.load(Ordering::SeqCst),
+            1,
+            "the new occupant runs, and the old one's standing grant wakes nobody"
+        );
+    }
+
     #[test]
     fn a_critical_section_nests_and_only_the_outermost_exit_releases() {
+        let _alone = alone();
         let who = 7;
         CRITICAL.enter(who);
         assert_ne!(CRITICAL.owner.load(Ordering::Acquire), 0);
@@ -1443,6 +1588,7 @@ mod tests {
 
     #[test]
     fn a_thread_cannot_release_a_critical_section_it_does_not_hold() {
+        let _alone = alone();
         CRITICAL.enter(11);
         assert!(!CRITICAL.exit(12), "12 does not hold it");
         assert_ne!(CRITICAL.owner.load(Ordering::Acquire), 0, "11 still does");
@@ -1454,11 +1600,64 @@ mod tests {
         assert_ne!(me(), 0, "zero means the lock is free");
     }
 
+    /// `freeze` answers when the thread HAS stopped, not when it has been asked
+    /// to: the ticker hands the CPU to the next task on that answer.
+    #[test]
+    fn a_frozen_thread_has_already_stopped() {
+        static COUNT: AtomicU64 = AtomicU64::new(0);
+        static STOP: AtomicBool = AtomicBool::new(false);
+        if !backend::PREEMPTIVE || cfg!(miri) {
+            return;
+        }
+        let join = std::thread::spawn(|| {
+            while !STOP.load(Ordering::Relaxed) {
+                COUNT.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        let handle = backend::thread_handle_of(&join);
+        let mut moved = 0;
+        let mut rounds = 0;
+        let start = std::time::Instant::now();
+        while rounds < 3_000 && start.elapsed() < Duration::from_secs(3) {
+            rounds += 1;
+            let before = COUNT.load(Ordering::SeqCst);
+            while COUNT.load(Ordering::SeqCst) == before {
+                std::thread::yield_now();
+            }
+            assert!(backend::freeze(handle), "freeze refused a running thread");
+            let at_freeze = COUNT.load(Ordering::SeqCst);
+            for _ in 0..2_000 {
+                std::hint::spin_loop();
+            }
+            moved += u32::from(COUNT.load(Ordering::SeqCst) != at_freeze);
+            assert!(backend::thaw(handle));
+        }
+        STOP.store(true, Ordering::Relaxed);
+        join.join().unwrap();
+        assert_eq!(moved, 0, "ran on after `freeze` answered, of {rounds}");
+    }
+
+    /// `Kernel::port_yield` counts the yield and then asks for it, so counting
+    /// in `yield_now` as well would report two for one.
+    #[test]
+    fn a_kernel_yield_is_counted_once() {
+        let _alone = alone();
+        let port = HostPort::new();
+        port.enter_critical();
+        port.count_yield();
+        port.yield_now();
+        // Drop the request rather than take it: no task is running here.
+        PENDING.store(false, Ordering::SeqCst);
+        port.exit_critical();
+        assert_eq!(port.yield_count(), 1, "one `portYIELD()`, one count");
+    }
+
     /// A yield asked for from inside a critical section must be PENDED,
     /// not taken -- that is the whole of what `PendSV` being the
     /// lowest-priority exception buys on a chip.
     #[test]
     fn a_yield_inside_a_critical_section_is_pended_rather_than_taken() {
+        let _alone = alone();
         let who = me();
         PENDING.store(false, Ordering::SeqCst);
         CRITICAL.enter(who);

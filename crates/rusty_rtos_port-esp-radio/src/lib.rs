@@ -83,9 +83,9 @@ extern crate alloc;
 // the fleet gate for everyone.
 //
 // The cost of that is real and is named here: a default-feature check does
-// not compile the adapter at all. Both arms are therefore built explicitly,
-// and `cargo xtask radio-arms` is what does it — a green fleet gate is not
-// evidence about this module.
+// not compile the adapter at all, so each arm has to be built by name. CI's
+// `no_std` job builds the RISC-V one. The Xtensa one needs the `esp` toolchain,
+// which CI does not have: only a firmware build that uses it compiles it.
 #[cfg(all(
     any(feature = "xtensa", feature = "riscv"),
     feature = "ipc-implementations"

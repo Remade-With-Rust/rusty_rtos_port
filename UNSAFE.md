@@ -21,7 +21,7 @@ Two kinds, and nothing else.
 | `write_reg` / `read_reg` | `write_volatile` / `read_volatile` on a core peripheral | Every caller passes one of the module's own `const` addresses — `ICSR`, `SYST_*`, `SHPR3` — which are fixed by ARMv7-M and always mapped. Not reachable with a caller-supplied address; both are private. |
 | `CortexMPort::idle` | `wfi` | A hint instruction; cannot fault. |
 | `suppress_ticks_and_sleep` | `dsb; wfi; isb` around the tickless sleep | Two barriers and a hint: none can fault, none touches memory, and none changes a register the compiler tracks (`nomem, nostack, preserves_flags`). The SysTick reprogramming around it goes through `write_reg` / `read_reg` above. |
-| `pend_switch` | `dsb; isb` after writing `PENDSVSET` | The barriers the ARM ARM requires after a write that changes exception state. |
+| `pend_switch` | `dsb; isb` after writing `PENDSVSET` | The barriers the ARM ARM requires after a write that changes exception state. They are `nomem`, so a `compiler_fence` stands on each side of the pair: the task's plain writes are in memory before the switch, and its reads after it are made again (`firmware/mps2-an385-qemu-switch` fails without them). |
 
 ### 2. The context switch
 
@@ -29,9 +29,8 @@ This is the reason the crate exists and the reason it is allowed unsafe.
 
 | item | what it does | why it is sound |
 |---|---|---|
-| `init_stack` | Writes an initial exception frame | A documented `unsafe fn` (it was a safe `fn` through 0.2.1, which was unsound: safe code could hand it any address). The caller guarantees `top & !7` is one past at least 16 writable words used by nothing else. Every write is inside `aligned_top[-16 .. aligned_top]`, formed only by offsetting within that range, and the frame's layout is the architecture's: `xPSR, PC, LR, R12, R3, R2, R1, R0` high to low, then `R11..R4` below it. `fuzz/task_stacks` checks the window on every size and alignment. |
-| the `PendSV` symbol (`global_asm!` in `mod pendsv`) | Saves `r4-r11`, stores the SP, calls the scheduler, restores | `r4-r11` are exactly the registers the hardware does **not** stack on exception entry, so they are the ones that must be saved by hand. The handler refuses to touch anything when `CURRENT_SP_SLOT` or the slot it names is `0`, which is the "nothing is running yet" case. |
-| `kairos_pick_next` | `transmute` a `usize` to the scheduler fn pointer | The static only ever holds a value written by `set_scheduler`, whose parameter is that exact fn type; `0` is checked first as "none installed". |
+| `init_stack` | Writes an initial exception frame | A documented `unsafe fn` (it was a safe `fn` through 0.2.1, which was unsound: safe code could hand it any address). The caller guarantees `top & !7` is one past at least 16 writable words used by nothing else. Every write is inside `aligned_top[-16 .. aligned_top]`, formed only by offsetting within that range, and the frame's layout is the architecture's: `xPSR, PC, LR, R12, R3, R2, R1, R0` high to low, then `R11..R4` below it. The writes are plain; a `compiler_fence` after the last one puts the frame in memory before the caller can publish it. `fuzz/task_stacks` checks the window on every size and alignment. |
+| the `PendSV` symbol (`global_asm!` in `mod pendsv`) | Saves `r4-r11`, stores the SP, calls the scheduler, restores | The scheduler is called from the asm: `SCHEDULER` only ever holds a value written by `set_scheduler`, whose parameter is that exact fn type, and `0` is checked first as "none installed". `r4-r11` are exactly the registers the hardware does **not** stack on exception entry, so they are the ones that must be saved by hand. The handler refuses to touch anything when `CURRENT_SP_SLOT` or the slot it names is `0`, which is the "nothing is running yet" case. On a hard-float target it also saves `s16-s31` when `EXC_RETURN` bit 4 says the task has FPU state, and marks that in bit 0 of the saved SP so the incoming task's own frame size is restored. |
 | `start_first_task` | Sets PSP, switches `CONTROL.SPSEL`, enters the task | Documented `unsafe fn`: the caller must have built the stack with `init_stack` and installed a scheduler. |
 
 
@@ -50,9 +49,10 @@ that is genuinely different, because a RISC-V trap saves nothing.
 
 | item | what it does | why it is sound |
 |---|---|---|
-| `mask_interrupts` / `unmask_interrupts` (behind `enter_critical` / `exit_critical`) | `csrrci` / `csrsi` on `mstatus.MIE` | A CSR write defined by the ISA. Cannot fault, touches no memory, and the nesting count is `saturating_sub` so a stray exit cannot wrap the depth and mask interrupts for ever. |
+| `mask_interrupts` / `unmask_interrupts` / `restore_interrupts` (behind `enter_critical` / `exit_critical`) | `csrrci` / `csrsi` / `csrs` on `mstatus.MIE` | A CSR write defined by the ISA. Cannot fault. Not `nomem`: the write decides who may touch memory, so it is a compiler barrier (`firmware/riscv32-qemu-critical` fails without that). The nesting count is decremented only above one, so a stray exit cannot wrap the depth and mask interrupts for ever. |
 | `idle_wait` | `wfi` | A hint instruction; cannot fault, touches no memory. |
 | `raise_switch` / `clear_switch_request` | `write_volatile` to `CLINT_MSIP` | A single fixed address, a module `const`, not reachable with a caller-supplied one. |
+| `interrupts_masked` (behind `in_isr`) | `csrr` on `mstatus` | A CSR read. No memory, no fault. |
 | `mcycle` / `minstret` | `csrr` | Architecturally-defined counters. No memory, no fault. |
 
 ### 2. The COOPERATIVE context switch
@@ -60,8 +60,9 @@ that is genuinely different, because a RISC-V trap saves nothing.
 | item | what it does | why it is sound |
 |---|---|---|
 | `new_task_context` | Fills a `Context` and points `ra` at the trampoline | Writes nothing through the stack pointer: it only rounds `stack_top` down to the ABI's 16-byte alignment and records it. The arguments travel in `s1`/`s2` because a switch restores only the callee-saved set. |
-| `kairos_riscv_switch` (`global_asm!` in `mod asm`) | Fourteen stores, fourteen loads, `ret` | `ra`, `sp` and `s0`–`s11` are exactly the registers a trap does not preserve. `#[repr(C)]` on `Context` is what makes the offsets a contract rather than a coincidence, and a null outgoing pointer is tested first. |
-| `switch_context` | `call` into the above | Documented `unsafe fn`: both pointers must be valid and `next` must be a context this port built. |
+| `kairos_riscv_switch` (`global_asm!` in `mod asm`) | Fourteen stores, fourteen loads, `ret` | `ra`, `sp` and `s0`–`s11` are exactly the registers a trap does not preserve. `#[repr(C)]` on `Context` is what makes the offsets a contract rather than a coincidence, and the stores go through `a0` untested, so nothing but `switch_context` may call it. |
+| `kairos_riscv_resume` (the same `global_asm!`) | The second half of the above, entered on its own: fourteen loads, `ret` | For an outgoing task that is discarded. It reads `a1` and never looks at `a0`. |
+| `switch_context` | `call` into one of the two above | Documented `unsafe fn`: `current` must be valid unless it is `None` or null, `next` must be valid and a context this port built. The null test is here, in Rust, and sends a null to `kairos_riscv_resume`; `firmware/riscv32-qemu-switch` hangs without it. |
 
 ### 3. The PREEMPTIVE context switch
 
@@ -145,7 +146,7 @@ the switch, and this crate owns the policy.
 | item | what it does | why it is sound |
 |---|---|---|
 | `backend::thread_handle_of` | `JoinHandle::as_raw_handle` | Borrowed, not owned. This replaced a `DuplicateHandle` of `GetCurrentThread` called from inside the thread, which had a window: a thread that names ITSELF exists, may hold the run permit, and has no handle yet, so a tick landing in that window cannot freeze it. The `JoinHandle` is kept in `threads()` for the life of the process precisely so the handle stays valid; dropping it would close the handle and every later freeze would silently fail. |
-| `backend::freeze` | `SuspendThread` | The handle came from one of the two above and names a thread of this process. The SAFETY argument that matters is not about the call but about WHEN it is made: `Ticker::interrupt` takes the critical-section lock first, and every kernel call and every heap call is inside that lock, so a thread that is not holding it is not holding a lock of ours. What that does not cover is a lock we do not own — the C runtime's allocator, or `stdout` — and the cells that use this port touch neither from a task. |
+| `backend::freeze` | `SuspendThread`, then `GetThreadContext` into a zeroed local, whose answer is thrown away: reading the registers waits until the thread has stopped | The handle came from one of the two above and names a thread of this process. The SAFETY argument that matters is not about the call but about WHEN it is made: `Ticker::interrupt` takes the critical-section lock first, and every kernel call and every heap call is inside that lock, so a thread that is not holding it is not holding a lock of ours. What that does not cover is a lock we do not own — the C runtime's allocator, or `stdout` — and the cells that use this port touch neither from a task. |
 | `backend::thaw` | `ResumeThread` | As `freeze`. |
 | `backend::release` | `CloseHandle` | The handle is taken out of its slot with a `swap` first, so it cannot be used again. |
 
@@ -192,7 +193,8 @@ those are fenced on the `impl`, which owns them.
 
 | item | what it does | why it is sound |
 |---|---|---|
-| `register_slot` | writes a `*mut TaskSlot` into the `static mut SLOTS` table at the kernel's task index | Every writer runs inside `with_kernel`, with interrupts masked, on one core; the index is below `SLOT_CAPACITY` because `install` refuses a host holding more tasks, and the write goes through `as_mut()` on an in-bounds pointer. |
+| `register_slot` | writes a `*mut TaskSlot` into the `static mut SLOTS` table at the kernel's task index | Every writer after start-up runs inside `with_kernel`, with interrupts masked, on one core; the index is below `SLOT_CAPACITY` because `install` refuses a host holding more tasks, and the write goes through `as_mut()` on an in-bounds pointer. |
+| `release` | `Box::from_raw` on a slot, deletes its semaphore, `dealloc`s its stack with the stored layout | An `unsafe fn` with two callers. `schedule_task_deletion` passes the slot of another task it has just deleted and taken out of the table, under one mask. `task_create` passes the slot it found at its own new index: the kernel hands an index out again only when the task that had it is deleted, and a deleted task is never resumed, so nothing stands on that stack. |
 | `context_of` / `handle_for` | one aligned pointer load from `SLOTS`, then a field of the slot it names | Every non-null entry came from a `Box::into_raw` this module made and is cleared before the box is freed. `handle_for` checks the index against `SLOT_CAPACITY` first. |
 | `register_kernel_task` | `alloc`s a stack for `IDLE` / `Tmr Svc` and builds its first frame with `new_task_context` | A non-zero layout, the pointer checked for null; the frame is built at `stack + size`, one past the end of the allocation; the kernel never deletes its own tasks, so the stack is never freed. |
 | `task_entry` | `transmute`s the `usize` the radio handed `task_create` back into `extern "C" fn(*mut c_void)` | The value WAS that function pointer: `task_create` stored `task as *const () as usize`, and a function pointer round-trips through `usize` on every target this crate builds for. |

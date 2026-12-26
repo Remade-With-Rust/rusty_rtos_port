@@ -41,6 +41,11 @@ pub type Trampoline = extern "C" fn(task_fn: usize, param: usize) -> !;
 
 /// `new_task_context`, over whichever port is selected.
 ///
+/// The RISC-V port has two, and this is its PREEMPTIVE one: [`raise_switch`]
+/// pends an interrupt, so a task is entered by the trap's `mret` and needs a pc
+/// and a status in its frame. A host switches with the port's
+/// `switch_context_trap`. The cooperative frame leaves both zero.
+///
 /// # Safety
 /// As the underlying port's: `stack_top` must be the top of a live, suitably
 /// aligned stack that outlives the task, and must not be shared with another
@@ -54,7 +59,9 @@ pub unsafe fn new_task_context(
     stack_top: *mut u8,
 ) -> Context {
     // SAFETY: forwarded unchanged; the caller carries the port's contract.
-    unsafe { rusty_rtos_port_riscv::new_task_context(wrapper, task_fn, param, stack_top) }
+    unsafe {
+        rusty_rtos_port_riscv::new_task_context_preemptive(wrapper, task_fn, param, stack_top)
+    }
 }
 
 /// `new_task_context`, over whichever port is selected.

@@ -382,15 +382,18 @@ fn restore_interrupts(ps: u32) {
     }
 }
 
-#[cfg(not(target_arch = "xtensa"))]
+#[cfg(not(any(target_arch = "xtensa", test)))]
 #[inline(always)]
 fn mask_interrupts() -> u32 {
     0
 }
 
-#[cfg(not(target_arch = "xtensa"))]
+#[cfg(not(any(target_arch = "xtensa", test)))]
 #[inline(always)]
 fn restore_interrupts(_ps: u32) {}
+
+#[cfg(all(test, not(target_arch = "xtensa")))]
+use model::{mask_interrupts, mask_intlevel, restore_interrupts};
 
 impl Port for XtensaPort {
     /// This port SWITCHES STACKS, so the kernel must not commit a switch at
@@ -413,33 +416,60 @@ impl Port for XtensaPort {
         }
     }
 
+    /// In line on the speed profile and out of line under `small`, as the
+    /// RISC-V port's pair is; its `enter_critical` prices both.
+    #[cfg_attr(not(feature = "small"), inline)]
     fn enter_critical(&self) {
         let ps = mask_interrupts();
         // Only the OUTERMOST section's PS is kept: an inner `rsil` returns
         // a PS that is already masked, and restoring that on the way out
         // would leave interrupts off for good.
-        if self.nesting.fetch_add(1, Ordering::Relaxed) == 0 {
+        //
+        // A load and a store, not `fetch_add`: interrupts are masked, so nothing
+        // can come between them, and an atomic add on this ISA is an `s32c1i`
+        // loop.
+        let n = self.nesting.load(Ordering::Relaxed);
+        self.nesting.store(n.wrapping_add(1), Ordering::Relaxed);
+        if n == 0 {
             self.saved_ps.store(ps, Ordering::Relaxed);
         }
     }
 
+    /// See [`XtensaPort::enter_critical`] for when this is in line.
+    #[cfg_attr(not(feature = "small"), inline)]
     fn exit_critical(&self) {
         // Interrupts are masked here, so this read-modify-write needs no
         // atomicity of its own.
         let n = self.nesting.load(Ordering::Relaxed).saturating_sub(1);
         self.nesting.store(n, Ordering::Relaxed);
         if n == 0 {
-            self.exits.fetch_add(1, Ordering::Relaxed);
+            let exits = self.exits.load(Ordering::Relaxed);
+            self.exits.store(exits.wrapping_add(1), Ordering::Relaxed);
             restore_interrupts(self.saved_ps.load(Ordering::Relaxed));
         }
     }
 
+    #[inline]
     fn set_interrupt_mask_from_isr(&self) -> u32 {
         mask_interrupts()
     }
 
+    #[inline]
     fn clear_interrupt_mask_from_isr(&self, saved: u32) {
         restore_interrupts(saved);
+    }
+
+    /// The pair the kernel's `FromISR` calls take. The trait's default masks
+    /// nothing, which is right only where a handler cannot be interrupted; here
+    /// a level-1 handler can be, by levels 2 and 3.
+    #[inline]
+    fn enter_critical_from_isr(&self) -> u32 {
+        self.set_interrupt_mask_from_isr()
+    }
+
+    #[inline]
+    fn exit_critical_from_isr(&self, mask: u32) {
+        self.clear_interrupt_mask_from_isr(mask);
     }
 
     fn in_isr(&self) -> bool {
@@ -481,7 +511,7 @@ fn mask_intlevel() -> u32 {
     ps & 0xf
 }
 
-#[cfg(not(target_arch = "xtensa"))]
+#[cfg(not(any(target_arch = "xtensa", test)))]
 #[inline]
 fn mask_intlevel() -> u32 {
     0
@@ -502,3 +532,60 @@ fn idle_wait() {
 #[cfg(not(target_arch = "xtensa"))]
 #[inline]
 fn idle_wait() {}
+
+/// `PS` for this crate's own tests: one a thread, with the two instructions that
+/// change it modelled, so a test can see whether a method really masks.
+#[cfg(all(test, not(target_arch = "xtensa")))]
+mod model {
+    extern crate std;
+    use core::cell::Cell;
+
+    std::thread_local!(static PS: Cell<u32> = const { Cell::new(0) });
+
+    /// What a level-`level` handler runs with, `PS.WOE` and `PS.UM` set.
+    pub fn in_handler(level: u32) -> u32 {
+        PS.set(0x0004_0020 | level);
+        PS.get()
+    }
+    pub fn ps() -> u32 {
+        PS.get()
+    }
+    /// `rsil`: the old `PS`, and `INTLEVEL` SET to the critical level.
+    pub fn mask_interrupts() -> u32 {
+        PS.replace((PS.get() & !0xf) | 3)
+    }
+    /// `wsr.ps`.
+    pub fn restore_interrupts(ps: u32) {
+        PS.set(ps);
+    }
+    pub fn mask_intlevel() -> u32 {
+        PS.get() & 0xf
+    }
+}
+
+#[cfg(all(test, not(target_arch = "xtensa")))]
+mod tests {
+    use super::{Port, XtensaPort, model};
+
+    /// The from-ISR pair the KERNEL calls is `enter_critical_from_isr`, and its
+    /// default in the trait masks nothing. A level-1 or level-2 handler can be
+    /// interrupted on this ISA, so the port has to answer with its real mask.
+    ///
+    /// Run against a model of `PS`, so a body that does nothing fails as well as
+    /// a missing one. The instructions themselves are witnessed by
+    /// `bench/xtensa-static`, whose `isr_mask` row once had no `rsil`.
+    #[test]
+    fn the_kernels_isr_pair_masks_and_puts_back() {
+        let port = XtensaPort::new();
+        for level in 0..=2 {
+            let before = model::in_handler(level);
+            let outer = port.enter_critical_from_isr();
+            assert_eq!(model::ps(), (before & !0xf) | 3, "level {level}: masked");
+            let inner = port.enter_critical_from_isr();
+            port.exit_critical_from_isr(inner);
+            assert_eq!(model::mask_intlevel(), 3, "level {level}: still masked");
+            port.exit_critical_from_isr(outer);
+            assert_eq!(model::ps(), before, "level {level}: put back whole");
+        }
+    }
+}

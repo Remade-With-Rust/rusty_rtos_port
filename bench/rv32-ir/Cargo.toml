@@ -1,0 +1,37 @@
+# rv32 instruction rows: exact retired-instruction counts under QEMU.
+# Its own workspace, like every bench here. Run it with ./run.sh.
+[package]
+name = "rv32-ir"
+version = "0.0.0"
+edition = "2021"
+publish = false
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+# The crates under test, by path, no default features. `rusty_rtos_core` is the
+# umbrella sibling, as in `bench/port-ir`, so one `Port` trait is in the graph.
+rusty_rtos_port-riscv = { path = "../../crates/rusty_rtos_port-riscv", default-features = false }
+rusty_rtos_port-core = { path = "../../crates/rusty_rtos_port-core", default-features = false }
+rusty_rtos_core = { version = "0.2.8", default-features = false }
+riscv-rt = "0.12"
+riscv = { version = "0.12", features = ["critical-section-single-hart"] }
+riscv-semihosting = "0.1"
+panic-halt = "1"
+
+[features]
+# A corpus small enough for the traced census (QEMU logs every block).
+tiny = []
+
+# -O2, one codegen unit, no LTO: the tick-work cell's profile, and the
+# boundary a downstream crate gets by default.
+[profile.release]
+opt-level = 2
+lto = false
+codegen-units = 1
+panic = "abort"
+debug = "line-tables-only"
+
+[workspace]
+
+[patch.crates-io]
+rusty_rtos_core = { path = "../../../rusty_rtos_core/crates/rusty_rtos_core" }

@@ -178,6 +178,24 @@ extern "C" fn body(_task_fn: usize, task: usize) -> ! {
     }
 }
 
+/// Tasks that switched away with nowhere to be saved.
+static DISCARDED: AtomicU32 = AtomicU32::new(0);
+
+/// Leaves for good, naming its own context as `None` or as a null pointer. Both
+/// mean "discard me"; a null that is written through faults, and the cell hangs.
+extern "C" fn once(_task_fn: usize, null: usize) -> ! {
+    DISCARDED.fetch_add(1, Ordering::Relaxed);
+    let nowhere = (null == 1).then(|| core::hint::black_box(core::ptr::null_mut::<Context>()));
+    // SAFETY: `main` waits in its own context, and nothing resumes this task.
+    #[expect(unsafe_code, reason = "the contexts are this cell's own statics")]
+    unsafe {
+        switch_context(nowhere, (&raw const CONTEXTS).cast::<Context>().add(MAIN));
+    }
+    loop {
+        core::hint::spin_loop();
+    }
+}
+
 #[entry]
 fn main() -> ! {
     hprintln!();
@@ -200,6 +218,18 @@ fn main() -> ! {
 
     // Into task A. It hands back when it has run its laps.
     hand_over(MAIN, 0);
+
+    // Two tasks on A's stack, which A is done with: each leaves unsaved.
+    for null in 0..2 {
+        // SAFETY: as above; task A is never resumed again.
+        #[expect(unsafe_code, reason = "building a task stack")]
+        unsafe {
+            let top = (&raw mut STACK_A).cast::<u8>().add(STACK_BYTES);
+            (&raw mut CONTEXTS).cast::<Context>().write(new_task_context(once, 0, null, top));
+            let base = (&raw mut CONTEXTS).cast::<Context>();
+            switch_context(Some(base.add(MAIN)), base);
+        }
+    }
 
     let laps_a = LAPS_A.load(Ordering::Relaxed);
     let laps_b = LAPS_B.load(Ordering::Relaxed);
@@ -254,6 +284,10 @@ fn main() -> ! {
     check(faults == 0, "every witness survived every switch");
     check(laps_a >= LAPS, "task A ran its full count");
     check(laps_b + 1 >= LAPS, "task B ran too, so both were resumed");
+    check(
+        DISCARDED.load(Ordering::Relaxed) == 2,
+        "a task with no context to save, `None` or null, is discarded",
+    );
     check(
         instrs_live,
         "minstret advances, so this machine can supply a WORK count",

@@ -39,10 +39,14 @@
 //!
 //! # The cells that also need the kernel
 //!
-//! `switch` depends on `rusty_rtos_port-cortex-m` alone. The others also
-//! pull in `rusty_rtos_kernel`, so they must not be run while THAT
-//! repository is being mutated in place: a mutated kernel would fail them
+//! `switch`, `fpu` and `tickphase` depend on `rusty_rtos_port-cortex-m` alone.
+//! The others also pull in `rusty_rtos_kernel`, so they must not be run while
+//! THAT repository is being mutated in place: a mutated kernel would fail them
 //! and the failure would be scored against the port.
+//!
+//! They also need `rusty_rtos_core` patched to the sibling checkout, in this
+//! repository's git-ignored `.cargo/config.toml`. Without it `preempt` and
+//! `tickless` do not compile, and fail here. `firmware/README.md` has the lines.
 
 // A host test: an `expect` or a `panic` IS the failure report, and the
 // arithmetic is on deadlines and counts this file controls.
@@ -105,6 +109,8 @@ fn cell(name: &str) -> (bool, String) {
         .args(["build", "--release"])
         .current_dir(&dir)
         .env_remove("CARGO_BUILD_TARGET")
+        // The ELF is looked for under the cell's own `target/`.
+        .env_remove("CARGO_TARGET_DIR")
         .env_remove("RUSTFLAGS")
         .env_remove("CARGO_ENCODED_RUSTFLAGS")
         .env_remove("CARGO_BUILD_RUSTFLAGS");
@@ -187,6 +193,13 @@ fn cortex_m_switch_cell_passes() {
     require("mps2-an385-qemu-switch");
 }
 
+/// The same switch with an FPU, on a Cortex-M4F: `s0`-`s31` per task, and
+/// tasks whose exception frames differ in size.
+#[test]
+fn cortex_m_fpu_cell_passes() {
+    require("mps2-an386-qemu-fpu");
+}
+
 /// The SysTick-driven preemptive schedule.
 #[test]
 fn cortex_m_preempt_cell_passes() {
@@ -197,6 +210,13 @@ fn cortex_m_preempt_cell_passes() {
 #[test]
 fn cortex_m_tickless_cell_passes() {
     require("mps2-an385-qemu-tickless");
+}
+
+/// The same sleep against a wall clock, woken in the middle of ticks: the
+/// kernel's clock must not run slow for it.
+#[test]
+fn cortex_m_tickphase_cell_passes() {
+    require("mps2-an385-qemu-tickphase");
 }
 
 /// The kernel itself, on the cortex-m port.

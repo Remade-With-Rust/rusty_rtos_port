@@ -37,7 +37,7 @@ trait from [`rusty_rtos_core`](https://crates.io/crates/rusty_rtos_core).
 
 ```toml
 [dependencies]
-rusty_rtos_port-riscv = "0.2"
+rusty_rtos_port-riscv = "0.3"
 ```
 
 ## Performance
@@ -50,7 +50,7 @@ rusty_rtos_port-riscv = "0.2"
 A cooperative Kairos switch measures 2.77× cheaper and that should **not** be
 quoted as a win: FreeRTOS's `portYIELD()` is `ecall`, which takes the interrupt
 trap and must save everything an interrupt could have clobbered. The Cortex-M
-arm, at exact parity, is what shows that the gap is about where a yield is
+arm, two instructions apart, is what shows that the gap is about where a yield is
 taken.
 
 ```sh

@@ -5,6 +5,128 @@ without a method is not a number. Counters before clocks; an external oracle
 before a self-metric; the method line names the machine, the pinning, the arm
 order and the null-arm floor for anything timed.
 
+## After the review of the five veins (2026-12-25)
+
+An independent review of the entry below asked five questions. Three were
+defects, each now with a check that failed first. **No row moved**: rv32, M3,
+M4F and Xtensa read what the table below says, every anchor too.
+
+| fix | the check | before | after | cost |
+|---|---|---:|---:|---|
+| Cortex-M tickless stops SysTick, then reads COUNTFLAG | `mps2-an385-qemu-tickphase`: windows lost to a wake at their last cycles | 5 of 1,000 | 0 | none: two register accesses changed places. The sleep has no row |
+| `pend_switch` and `init_stack` are compiler barriers | `mps2-an385-qemu-switch`: plain writes before a yield that the switch does not see | 20 of 20 | 0 | none, once `#[inline]` is said (below) |
+| RISC-V `switch_context(Some(null), _)` discards again | `riscv32-qemu-switch`: a task that leaves with null | hangs | discarded | none where the compiler knows the pointer is not null, which is every caller here; one branch a switch where it does not |
+| the Xtensa from-ISR test runs the pair against a model of `PS` | an enter, and an exit, that do nothing | passed | both fail | test only |
+
+**Corrected.** The null test was dropped by `d1af21e`, and its -2.3% on
+`switch_coop` did not depend on that: it comes from choosing the entry in Rust.
+The review called the missing barrier possible and not observed; it is
+observable, in an LTO build, and `pend_switch` had lacked it since before the
+veins. `ce6ac50` only widened it to the first frame.
+
+**A fence is not free by itself.** `compiler_fence` emits nothing, but it is a
+call to the pass that decides what may be inlined from another crate. With it
+and without `#[inline]`, `pend_switch`, `tick` and `yield_from_isr` went out of
+line: M3 `switch` 176,026 -> 204,020, `switch_self` 88,014 -> 102,011,
+`switch_fresh` 234,020 -> 254,019, `tick_count` 26,192 -> 52,030, `isr_query`
+28,017 -> 32,013; M4F moved by the same amounts. The entry below
+calls `#[inline]` on `pend_switch` refuted at 0; it is load bearing now.
+
+**The same on RISC-V, fixed after (2026-12-26).** `raise_switch` was the same bare
+volatile write. `firmware/riscv32-qemu-preempt` now makes twenty requests between
+two plain writes: 20 of 20 were not seen by the interrupt, and with a
+`compiler_fence` on each side 0 are. Cost: none, all 19 rv32 rows and anchors are
+identical; `raise_switch` already said `#[inline]`.
+
+**Not known.** The tickless check aims a second timer at one or two
+instructions, so its 5 in 1,000 belongs to this build and this emulator, not to
+a device. The barrier check needs LTO to fail.
+
+Method: as below, same rigs, same rustc 1.100.1. Gate: 44 tests pass, 2
+ignored; clippy, fmt and the unsafe census clean; five Cortex-M and four RV32
+cells pass. The Cortex-M `preempt` and `tickless` cells, here and in the entry
+below, were built with `rusty_rtos_core` patched to the sibling checkout in a
+git-ignored `.cargo/config.toml`; without it they do not compile
+(`firmware/README.md`).
+
+## Five veins of instructions, and the bugs beside them (2026-12-25)
+
+Whole rows, `d06969c` (the bench, nothing optimised) against the end of the
+branch, fixes included. Every anchor is unmoved. A row is the whole loop, the
+bench's own instructions included, so it is not the cost of one operation.
+
+| row | before | after | |
+|---|---:|---:|---:|
+| rv32 `crit_on` / `crit_off` | 68,040 / 64,040 | 62,040 / 62,040 | -8.8% / -3.1% |
+| rv32 `crit_nested` | 144,027 | 140,027 | -2.8% |
+| rv32 `crit_fields` | 110,065 | 96,065 | -12.7% |
+| rv32 `isr_query` | 72,016 | 70,016 | -2.8% |
+| rv32 `tick_count` | 60,015 | 28,018 | -53.3% |
+| rv32 `switch_coop` | 176,052 | 172,052 | -2.3% |
+| rv32 `switch_discard` | 280,018 | 182,019 | -35.0% |
+| rv32 `switch_trap` / `switch_trap_self` | 516,017 / 248,032 | 512,017 / 178,032 | -0.8% / -28.2% |
+| rv32 `new_ctx` / `new_ctx_trap` | 164,015 / 164,015 | 82,015 / 82,014 | -50.0% |
+| rv32 `sim_isr` | 101,027 | 67,027 | -33.7% |
+| M3, M4F `crit_on` / `crit_off` | 90,018 / 88,018 | 60,020 / 56,020 | -33.3% / -36.4% |
+| M3, M4F `crit_nested` | 266,011 | 158,013 | -40.6% |
+| M3, M4F `mask_on` / `mask_off` | 60,018 / 56,018 | 36,018 / 28,018 | -40.0% / -50.0% |
+| M3, M4F `init_stack` | 82,013 | 68,013 | -17.1% |
+| M3, M4F `sleep_decline` | 42,010 | 40,010 | -4.8%, from a fix |
+| M3 `switch` / `_self` / `_fresh` | 212,026 / 106,014 / 284,020 | 176,026 / 88,014 / 234,020 | -17.0% / -17.0% / -17.6% |
+| M4F `switch` / `_self` / `_fresh` | 212,026 / 106,014 / 284,020 | 196,026 / 98,014 / 254,020 | -7.5% / -7.5% / -10.6%, and it now saves the FPU |
+| Xtensa `enter` / `exit` / `section` (static) | 24 / 29 / 107 | 9 / 14 / 44 | -62% / -52% / -59% |
+| Xtensa `isr_mask` (static) | 6 | 9 | +3: it did not mask before |
+
+Unmoved: rv32 `mask_on` 44,030, `mask_off` 40,030, `sim_crit` 62,277,
+`sim_nested` 60,277, `sim_unwind` 60,036, `sim_tick` 36,026; M3 and M4F
+`tick_count` 26,192, `isr_query` 28,017; Xtensa `in_isr` 8, `new_ctx` 33,
+`tick` 16, `yield` 19, `yield_from_isr` 20.
+
+| vein | wins |
+|---|---|
+| RISC-V critical section | `32c735e` `45d9519` |
+| RISC-V switch and first context | `1cac995` `d1af21e` `ec39ca0` |
+| Cortex-M masks and critical section | `ffa73fe` `680b718` `865b8b1` |
+| Cortex-M `PendSV` and first frame | `3a1450f` `bf53ee1` `dee1d7c` `ce6ac50` |
+| Xtensa critical section | `419cf03` `420023f` |
+| one each, so not veins | sim ISR mask `0e77bce`; RISC-V counters `082da3e` |
+
+**Refuted, each measured and put back.**
+
+| idea | result |
+|---|---|
+| rv32: write `MIE` back untested in the ISR half too | `mask_on` -2,001, `mask_off` +1,999, and handlers are the `off` case |
+| rv32: plain load/add/store for a counter while masked | `exits`: `crit_on` 62,040 -> 64,040; `nesting`: `crit_nested` 140,027 -> 154,027. One `amoadd` is one instruction. The same change WON on Cortex-M and Xtensa, where an atomic add is a retry loop |
+| rv32: the first context as a literal with plain zeros | `new_ctx` 164,015 -> 170,015: a longer run of zeros, still a `memset` |
+| Cortex-M: `#[inline]` on `init_stack` | `init_stack` 68,013 -> 46,018, `switch_fresh` 234,020 -> 252,024 |
+| Cortex-M: `#[inline]` on `pend_switch`; the counters on Cortex-M and Xtensa | 0, or 11 in 26,192: in line already |
+| Xtensa: compare the nesting count as loaded | `exit` 19 -> 21: this core has `maxu`. It won on the other two |
+| sim: the guarded exit the x86 build uses | `sim_crit` -4,000, `sim_nested` +2,000, `sim_isr` +2,000 |
+
+**What the fixes cost.** The RISC-V compiler barrier (`a10bc53`): one
+instruction a nested section and one an ISR query. RISC-V `in_isr` (`69351e8`):
+one. The FPU save (`cdda90a`): twelve a switch on M4F, of which `bf53ee1` took
+seven back for a task with no FPU state. The Xtensa mask (`045907b`): three,
+static. The yield count, tickless phase, radio adapter and two host-port fixes
+have no row that went up.
+
+**Not known.** The Xtensa numbers count emitted code, all arms; nothing here
+runs an LX7 and none of it was tried on a chip. The flash cost of putting the
+pairs in line on Cortex-M and Xtensa was not measured (`small` keeps the old
+shape). The README's 74 for a preemptive RV32 switch was counted by a tool in
+the umbrella and not taken again; the switch itself is one shorter. The RISC-V
+port saves no float registers. An instruction count is not a time.
+
+Method: rows are 2,000 rounds unless the bench says otherwise, inputs behind
+`black_box`. rv32: `bench/rv32-ir`, rv32imac, -O2, no LTO, QEMU `virt`,
+`-icount shift=0`, `minstret`. Cortex-M: `bench/m3-ir`, -O2, QEMU `mps2-an385`
+and `mps2-an386`, a 25 MHz board timer under `-icount shift=10`. Xtensa:
+`bench/xtensa-static`, `objdump` of the library. Same source, same number.
+rustc 1.100.1. Gate at the end: 44 tests pass, 2 ignored; clippy and fmt clean;
+nine cells pass (five Cortex-M, two of them only with the local
+`rusty_rtos_core` patch, and four RV32) and `firmware/host-kernel`; the port
+crates check on `thumbv7em-none-eabihf` and `riscv32imac-unknown-none-elf`.
+
 ## The sim port against the C Posix port (2026-09-09, K1)
 
 | gate | result | method |
