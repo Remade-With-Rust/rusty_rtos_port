@@ -55,6 +55,25 @@ The two tickless cells are worth reading together: they reach the same result
 by **opposite mechanisms**, because `wfi` leaves the interrupt mask alone and
 `waiti 0` does not. Each README says why its own shape is forced.
 
+**Four Cortex-M cells build only with a local `rusty_rtos_core` patch:**
+`mps2-an385-qemu-preempt`, `-tickless`, `-kernel` and `mps2-an505-qemu-mpu`.
+They take the kernel and the core from the sibling checkouts, while the port
+crate asks crates.io for its own core. Two copies of `rusty_rtos_core` are then
+in the graph, `CortexMPort` implements the wrong one's `Port`, and the build
+stops with some sixty errors. In the Kairos umbrella `kairos patches` writes the
+patch; it is git-ignored, so a clone does not have it. By hand, with the
+siblings checked out beside this repository, put this in `.cargo/config.toml` at
+its root:
+
+```toml
+[patch.crates-io]
+rusty_rtos_core = { path = "../rusty_rtos_core/crates/rusty_rtos_core" }
+```
+
+A build with the patch rewrites `Cargo.lock`; do not commit that. The `-switch`,
+`-tickphase` and `mps2-an386-qemu-fpu` cells need no sibling and no patch, and
+of the RV32 cells the two that need it carry it in their manifests.
+
 Rules:
 
 - Depend on this repo's crates by **path** (`../../crates/rusty_rtos_port`) inside a

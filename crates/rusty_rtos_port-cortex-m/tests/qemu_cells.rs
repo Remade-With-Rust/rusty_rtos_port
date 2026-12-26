@@ -39,10 +39,14 @@
 //!
 //! # The cells that also need the kernel
 //!
-//! `switch` depends on `rusty_rtos_port-cortex-m` alone. The others also
-//! pull in `rusty_rtos_kernel`, so they must not be run while THAT
-//! repository is being mutated in place: a mutated kernel would fail them
+//! `switch`, `fpu` and `tickphase` depend on `rusty_rtos_port-cortex-m` alone.
+//! The others also pull in `rusty_rtos_kernel`, so they must not be run while
+//! THAT repository is being mutated in place: a mutated kernel would fail them
 //! and the failure would be scored against the port.
+//!
+//! They also need `rusty_rtos_core` patched to the sibling checkout, in this
+//! repository's git-ignored `.cargo/config.toml`. Without it `preempt` and
+//! `tickless` do not compile, and fail here. `firmware/README.md` has the lines.
 
 // A host test: an `expect` or a `panic` IS the failure report, and the
 // arithmetic is on deadlines and counts this file controls.

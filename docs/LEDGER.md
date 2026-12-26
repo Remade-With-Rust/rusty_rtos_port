@@ -5,6 +5,48 @@ without a method is not a number. Counters before clocks; an external oracle
 before a self-metric; the method line names the machine, the pinning, the arm
 order and the null-arm floor for anything timed.
 
+## After the review of the five veins (2026-12-25)
+
+An independent review of the entry below asked five questions. Three were
+defects, each now with a check that failed first. **No row moved**: rv32, M3,
+M4F and Xtensa read what the table below says, every anchor too.
+
+| fix | the check | before | after | cost |
+|---|---|---:|---:|---|
+| Cortex-M tickless stops SysTick, then reads COUNTFLAG | `mps2-an385-qemu-tickphase`: windows lost to a wake at their last cycles | 5 of 1,000 | 0 | none: two register accesses changed places. The sleep has no row |
+| `pend_switch` and `init_stack` are compiler barriers | `mps2-an385-qemu-switch`: plain writes before a yield that the switch does not see | 20 of 20 | 0 | none, once `#[inline]` is said (below) |
+| RISC-V `switch_context(Some(null), _)` discards again | `riscv32-qemu-switch`: a task that leaves with null | hangs | discarded | none where the compiler knows the pointer is not null, which is every caller here; one branch a switch where it does not |
+| the Xtensa from-ISR test runs the pair against a model of `PS` | an enter, and an exit, that do nothing | passed | both fail | test only |
+
+**Corrected.** The null test was dropped by `d1af21e`, and its -2.3% on
+`switch_coop` did not depend on that: it comes from choosing the entry in Rust.
+The review called the missing barrier possible and not observed; it is
+observable, in an LTO build, and `pend_switch` had lacked it since before the
+veins. `ce6ac50` only widened it to the first frame.
+
+**A fence is not free by itself.** `compiler_fence` emits nothing, but it is a
+call to the pass that decides what may be inlined from another crate. With it
+and without `#[inline]`, `pend_switch`, `tick` and `yield_from_isr` went out of
+line: M3 `switch` 176,026 -> 204,020, `switch_self` 88,014 -> 102,011,
+`switch_fresh` 234,020 -> 254,019, `tick_count` 26,192 -> 52,030, `isr_query`
+28,017 -> 32,013; M4F moved by the same amounts. The entry below
+calls `#[inline]` on `pend_switch` refuted at 0; it is load bearing now.
+
+**Open.** RISC-V `raise_switch` is the same bare volatile write. The same three
+lines compiled for rv32imac lose their first plain store as well. Found by the
+sibling question, not fixed here.
+
+**Not known.** The tickless check aims a second timer at one or two
+instructions, so its 5 in 1,000 belongs to this build and this emulator, not to
+a device. The barrier check needs LTO to fail.
+
+Method: as below, same rigs, same rustc 1.100.1. Gate: 44 tests pass, 2
+ignored; clippy, fmt and the unsafe census clean; five Cortex-M and four RV32
+cells pass. The Cortex-M `preempt` and `tickless` cells, here and in the entry
+below, were built with `rusty_rtos_core` patched to the sibling checkout in a
+git-ignored `.cargo/config.toml`; without it they do not compile
+(`firmware/README.md`).
+
 ## Five veins of instructions, and the bugs beside them (2026-12-25)
 
 Whole rows, `d06969c` (the bench, nothing optimised) against the end of the
@@ -79,7 +121,8 @@ Method: rows are 2,000 rounds unless the bench says otherwise, inputs behind
 and `mps2-an386`, a 25 MHz board timer under `-icount shift=10`. Xtensa:
 `bench/xtensa-static`, `objdump` of the library. Same source, same number.
 rustc 1.100.1. Gate at the end: 44 tests pass, 2 ignored; clippy and fmt clean;
-nine cells pass (five Cortex-M, four RV32) and `firmware/host-kernel`; the port
+nine cells pass (five Cortex-M, two of them only with the local
+`rusty_rtos_core` patch, and four RV32) and `firmware/host-kernel`; the port
 crates check on `thumbv7em-none-eabihf` and `riscv32imac-unknown-none-elf`.
 
 ## The sim port against the C Posix port (2026-09-09, K1)
